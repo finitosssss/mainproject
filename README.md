@@ -31,7 +31,6 @@
 | `telegram_tracker.py` | User-аккаунты Telegram (Telethon) слушают сообщения от заданных отправителей и пересылают алерт ботом | ✅ работает |
 | `funding_monitor.py` | Ставка фандинга ниже порога в окне перед расчётом | ⏸ выключен |
 | `hedge_strategy.py` | Риск ликвидации и невыгодность хеджа long/short | ⏸ выключен |
-| `unique_strategy.py` | «1-часовая манипуляция» и «Spot/Futures Pump» | ⏸ выключен |
 
 Вспомогательные скрипты:
 
@@ -77,19 +76,13 @@ MONGO_URI=mongodb://...
 MONGO_DB_NAME_VOLUME_TRACKER=...      MONGO_COLLECTION_NAME_VOLUME_TRACKER=...
 MONGO_DB_NAME_FUNDING_MONITOR=...     MONGO_COLLECTION_NAME_FUNDING_MONITOR=...
 MONGO_DB_NAME_HEDGE_STRATEGY=...      MONGO_COLLECTION_NAME_HEDGE_STRATEGY=...
-MONGO_DB_NAME_UNIQUE_STRATEGY=...     MONGO_COLLECTION_NAME_UNIQUE_STRATEGY=...
 
 # Токены ботов и чаты для алертов
 VOLUME_TRACKER_TOKEN=...              VOLUME_TRACKER_CHAT_IDS=-100...,-100...
 TELEGRAM_TRACKER_BOT_TOKEN=...        TELEGRAM_TRACKER_CHAT_IDS=123...,456...
-UNIQUE_STRATEGY_TOKEN=...             UNIQUE_STRATEGY_CHAT_IDS=-100...
 FUNDING_BOT_TOKEN=...
 HEDGE_BOT_TOKEN=...
 TELEGRAM_CHAT_ID=-100...              # общий чат для фандинга и хеджа
-
-# Bybit (читает только unique_strategy.py)
-BYBIT_API_KEY=...
-BYBIT_API_SECRET=...
 ```
 
 `*_CHAT_IDS` — список ID через запятую.
@@ -206,29 +199,6 @@ BYBIT_API_SECRET=...
 }
 ```
 
-### 🔴 Unique Strategy
-
-```json
-{
-  "global_tracking": true,
-  "1hour_manipulation": [
-    {
-      "symbol": "BTCUSDT",
-      "enabled": true,
-      "min_volatility": 0.008,          // мин. волатильность последней свечи
-      "red_candles": 5                  // красных свечей подряд перед алертом
-    }
-  ],
-  "spot_futures_manipulation": [
-    {
-      "symbol": "all",                  // "all" или конкретный символ
-      "vol_multiplier": 2.5,            // во сколько раз объём выше среднего
-      "green_candles": 5                // зелёных свечей подряд (памп)
-    }
-  ]
-}
-```
-
 ---
 
 ## ☁️ Деплой в Azure
@@ -263,7 +233,7 @@ mainproject/
     ├── src/
     │   ├── main.py          # точка входа
     │   ├── volume_tracker.py, telegram_tracker.py, funding_monitor.py,
-    │   ├── hedge_strategy.py, unique_strategy.py
+    │   ├── hedge_strategy.py
     │   ├── setup_accounts.py, test_notification.py
     │   └── utils/
     │       ├── exchanges.py     # ExchangeAPI + адаптеры бирж

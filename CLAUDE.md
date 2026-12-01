@@ -19,7 +19,6 @@ mainproject-main/
     │   ├── test_notification.py # ручная проверка отправки алерта
     │   ├── funding_monitor.py  # ставки фандинга ниже порога перед расчётом (сейчас выключен)
     │   ├── hedge_strategy.py   # риск ликвидации и доходность хеджа long/short (выключен)
-    │   ├── unique_strategy.py  # 1h-манипуляция, spot/futures pump (выключен)
     │   └── utils/
     │       ├── exchanges.py  # ExchangeAPI + адаптеры: Bybit, Binance, OKX, Bitmart, Bitget, BingX,
     │       │                 #   MEXC, KuCoin, Gate, HTX, Hyperliquid, Asterdex; фабрика get_exchange_api()
@@ -40,7 +39,7 @@ mainproject-main/
 
 - **MongoDB** — у каждого бота своя база и коллекция (имена в env `MONGO_DB_NAME_*` / `MONGO_COLLECTION_NAME_*`), у каждого документа флаг `global_tracking`. Схемы описаны в `README.md`. Конфиги перечитываются на лету — менять поведение бота часто можно без деплоя.
 - `telegram_tracker`: база `tg_message_tracker`, коллекция `message_tracker`, один документ с фиксированным `_id` (`DOC_ID` в коде) с полями `accounts` и `targets`. В `accounts` лежат `api_id`, `api_hash` и `session_string` Telethon — это полный доступ к Telegram-аккаунтам владельца.
-- **`.env`** в корне репозитория (модули грузят его как `../../.env` от `src/`). Ключевые переменные: `MONGO_URI`, токены ботов `*_TOKEN`, чаты `*_CHAT_IDS` / `TELEGRAM_CHAT_ID`, `TELEGRAM_TRACKER_BOT_TOKEN`, `TELEGRAM_TRACKER_CHAT_IDS`, `BYBIT_API_KEY`, `BYBIT_API_SECRET`.
+- **`.env`** в корне репозитория (модули грузят его как `../../.env` от `src/`). Ключевые переменные: `MONGO_URI`, токены ботов `*_TOKEN`, чаты `*_CHAT_IDS` / `TELEGRAM_CHAT_ID`, `TELEGRAM_TRACKER_BOT_TOKEN`, `TELEGRAM_TRACKER_CHAT_IDS`.
 - Новая переменная окружения должна попасть в три места: код (`os.getenv`), `.env` и список `env_vars` в `generate_aci_yaml.py` — иначе в Azure её не будет.
 
 ## Локальный запуск
@@ -66,7 +65,7 @@ bash setup_venv.sh                 # один раз: .venv на Python 3.12 + �
 - Никогда не выводить, не логировать и не коммитить значения из `.env`, `session_string`, `api_hash`, токены ботов и API-ключи бирж. Проверять ключи — только «задан/не задан».
 - `*.session` (сессии Telethon) — в `.gitignore`, не трогать и не коммитить.
 - Перед коммитом проверять diff на вшитые токены, ID чатов и строки сессий.
-- Проект только мониторит рынок: ордеров и выводов в коде нет (ключи Bybit читает `unique_strategy.py`). Если задача требует торговли или перевода средств — сначала обсудить с владельцем, по умолчанию dry-run.
+- Проект только мониторит рынок: ордеров и выводов в коде нет, приватных API-ключей бирж проект не использует. Если задача требует торговли или перевода средств — сначала обсудить с владельцем, по умолчанию dry-run.
 - Сеть к биржам — только публичные/read-only эндпоинты; учитывать rate limit (429/418) и не долбить API в цикле без задержек.
 
 ## Стиль кода
