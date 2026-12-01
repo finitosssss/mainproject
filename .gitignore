@@ -10,3 +10,4 @@ funding_checker/final_deployment.yaml
 funding_checker/deployment_template.yaml
 *.session
 *.session-journal
+.venv-old*/
