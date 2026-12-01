@@ -60,7 +60,7 @@ bash setup_venv.sh                 # один раз: .venv на Python 3.12 + �
 
 `cd funding_checker && bash redeploy.sh` — собирает образ `fundingchecker:latest` в ACR `checkers`, генерирует `final_deployment.yaml` с секретами, удаляет и создаёт заново контейнер `checkers` в resource group `checkers`, потом удаляет yaml.
 - Деплой = прод, в нём реальные токены. Запускай только по прямой просьбе владельца.
-- В `redeploy.sh` пути к `.venv` захардкожены абсолютными — при переносе проекта их нужно поправить.
+- `redeploy.sh` находит `.venv` относительно себя; после переноса папки проекта `.venv` нужно пересобрать (`bash setup_venv.sh`).
 - Образ собирается из `src/` и `requirements.txt` — всё, что импортирует `main.py`, должно быть закоммичено/лежать там.
 
 ## Правила безопасности

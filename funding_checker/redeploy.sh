@@ -2,9 +2,12 @@
 # Complete Re-deploy script for Azure Container Instance
 # This script builds the image in ACR and updates the ACI via YAML configuration.
 
-source /Users/macbook/.gemini/antigravity/scratch/mainproject-main/funding_checker/.venv/bin/activate
-AZ_PATH="/Users/macbook/.gemini/antigravity/scratch/mainproject-main/funding_checker/.venv/bin/az"
-PY_PATH="/Users/macbook/.gemini/antigravity/scratch/mainproject-main/funding_checker/.venv/bin/python3"
+# Paths are relative to this script, so the project can live in any folder
+cd "$(dirname "$0")"
+VENV="$(pwd)/.venv"
+source "$VENV/bin/activate"
+AZ_PATH="$VENV/bin/az"
+PY_PATH="$VENV/bin/python3"
 
 echo "--- 1/4 Building fresh image in ACR ---"
 $AZ_PATH acr build --registry checkers --image fundingchecker:latest .
