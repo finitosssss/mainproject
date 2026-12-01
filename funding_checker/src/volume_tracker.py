@@ -247,8 +247,35 @@ def analyze_green_candles_with_volatility(api: ExchangeAPI, candles, required_co
     pattern_found = consecutive_green >= required_count and volatility_conditions_met
     return pattern_found, candle_details
 
-async def check_green_candles_for_symbols(api: ExchangeAPI, symbols_config):
-    session = await SessionManager.get_session()
+def _klines_limit_for(config: Optional[Dict]) -> int:
+    """Сколько минутных свечей нужно символу, чтобы хватило всем проверкам за цикл:
+    основной и solo_volatility — 5, green_candles — count + 3."""
+    limit = 5
+    green = (config or {}).get("green_candles")
+    if isinstance(green, dict):
+        count = green.get("count", 0)
+        if isinstance(count, (int, float)) and count + 3 > limit:
+            limit = int(count) + 3
+    return limit
+
+class CycleKlines:
+    """Минутные свечи на один проход цикла: каждый символ запрашивается у биржи один раз,
+    сразу с запасом под все проверки. Лишние старые свечи проверки не используют —
+    все они сортируют свечи по времени или ищут нужную по timestamp."""
+
+    def __init__(self, api: ExchangeAPI, session, symbols_config: Dict):
+        self.api = api
+        self.session = session
+        self.symbols_config = symbols_config
+        self._data: Dict[str, List[Any]] = {}
+
+    async def get(self, symbol: str) -> List[Any]:
+        if symbol not in self._data:
+            limit = _klines_limit_for(self.symbols_config.get(symbol))
+            self._data[symbol] = await self.api.fetch_klines(self.session, symbol, "1", limit)
+        return self._data[symbol]
+
+async def check_green_candles_for_symbols(api: ExchangeAPI, symbols_config, klines: CycleKlines):
     for symbol, config in symbols_config.items():
         if not config.get("enabled", True) or 'green_candles' not in config: continue
         green_config = config['green_candles']
@@ -256,7 +283,7 @@ async def check_green_candles_for_symbols(api: ExchangeAPI, symbols_config):
         volatility_thresholds = green_config.get('volatility_thresholds', [])
         if required_count <= 0 or not volatility_thresholds: continue
         try:
-            candles = await api.fetch_klines(session, symbol, interval="1", limit=required_count + 3)
+            candles = await klines.get(symbol)
             if not candles: continue
             pattern_found, candle_details = analyze_green_candles_with_volatility(api, candles, required_count, volatility_thresholds)
             if pattern_found:
@@ -270,14 +297,13 @@ async def check_green_candles_for_symbols(api: ExchangeAPI, symbols_config):
         except Exception as e:
             logger.warning(f"[{api.exchange_name.upper()}] green_candles check failed for {symbol}: {e}")
 
-async def check_solo_volatility_for_symbols(api: ExchangeAPI, symbols_config):
-    session = await SessionManager.get_session()
+async def check_solo_volatility_for_symbols(api: ExchangeAPI, symbols_config, klines: CycleKlines):
     for symbol, config in symbols_config.items():
         if not config.get("enabled", True) or 'volty_handels' not in config: continue
         threshold = config['volty_handels']
         if threshold <= 0: continue
         try:
-            candles = await api.fetch_klines(session, symbol, interval="1", limit=5)
+            candles = await klines.get(symbol)
             if not candles or len(candles) < 4: continue
             parsed_candles = []
             for c in candles:
@@ -420,8 +446,9 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
                 await asyncio.sleep(60)
                 continue
 
-            await check_green_candles_for_symbols(api, token_config)
-            await check_solo_volatility_for_symbols(api, token_config)
+            klines = CycleKlines(api, session, token_config)
+            await check_green_candles_for_symbols(api, token_config, klines)
+            await check_solo_volatility_for_symbols(api, token_config, klines)
             await check_token_transactions_for_symbols(api, token_config)
             
             for symbol in filtered:
@@ -429,7 +456,7 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
                     cfg = token_config.get(symbol)
                     if not cfg: continue
                     
-                    candles = await api.fetch_klines(session, symbol, "1", 5)
+                    candles = await klines.get(symbol)
                     if not candles: continue
                     
                     volatility = None
