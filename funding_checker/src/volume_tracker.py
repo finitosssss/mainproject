@@ -56,18 +56,41 @@ def get_cached_data(cache_key: str, cache_dict: Dict[str, CacheEntry]) -> Option
 def set_cache_data(cache_key: str, data: Any, ttl: float, cache_dict: Dict[str, CacheEntry]):
     cache_dict[cache_key] = CacheEntry(data=data, timestamp=time.time(), ttl=ttl)
 
-def get_all_exchanges_config_from_mongo() -> List[Dict]:
+# Один клиент на весь процесс (pymongo потокобезопасен и держит пул соединений).
+# Таймауты 5 с — чтобы недоступная Mongo не подвешивала бота на 30 с по умолчанию.
+_mongo_client: Optional[MongoClient] = None
+_config_lock = asyncio.Lock()
+
+def _get_mongo_client() -> MongoClient:
+    global _mongo_client
+    if _mongo_client is None:
+        _mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000, socketTimeoutMS=5000)
+    return _mongo_client
+
+async def get_all_exchanges_config_from_mongo() -> List[Dict]:
     cached = get_cached_data("all_exchange_configs", _config_cache)
     if cached is not None:
         return cached
-    
+
+    # Lock: если кэш истёк, в Mongo идёт один запрос, остальные мониторы ждут его результат
+    async with _config_lock:
+        cached = get_cached_data("all_exchange_configs", _config_cache)
+        if cached is not None:
+            return cached
+        # Синхронный pymongo — в отдельном потоке, чтобы не блокировать event loop
+        # (иначе на время запроса замирают все боты процесса, включая telegram_tracker)
+        results = await asyncio.to_thread(_fetch_exchanges_config_from_mongo)
+        if results is not None:
+            set_cache_data("all_exchange_configs", results, CONFIG_CACHE_TTL, _config_cache)
+            return results
+        return []
+
+def _fetch_exchanges_config_from_mongo() -> Optional[List[Dict]]:
+    """Читает конфиги из Mongo и группирует токены по биржам. None — при ошибке (не кэшируется)."""
     try:
-        client = MongoClient(MONGO_URI)
-        db = client[DB_NAME]
-        collection = db[COLLECTION_NAME]
+        collection = _get_mongo_client()[DB_NAME][COLLECTION_NAME]
         docs = list(collection.find({"global_tracking": True}))
-        client.close()
-        
+
         exchange_tokens = {}
         for doc in docs:
             tokens = doc.get("tokens", [])
@@ -96,12 +119,11 @@ def get_all_exchanges_config_from_mongo() -> List[Dict]:
                 "global_tracking": True,
                 "tokens": tokens
             })
-            
-        set_cache_data("all_exchange_configs", results, CONFIG_CACHE_TTL, _config_cache)
+
         return results
     except Exception as e:
         logger.error(f"Error fetching configs from Mongo: {e}")
-        return []
+        return None
 
 def format_symbol_for_exchange(symbol: str, exchange: str) -> str:
     if not symbol: return symbol
@@ -245,7 +267,8 @@ async def check_green_candles_for_symbols(api: ExchangeAPI, symbols_config):
                 if get_cached_data(cache_key, _api_cache) is None:
                     await TelegramManager.send_message(TOKEN, CHAT_IDS, msg, use_markdown=False)
                     set_cache_data(cache_key, True, 300, _api_cache)
-        except: pass
+        except Exception as e:
+            logger.warning(f"[{api.exchange_name.upper()}] green_candles check failed for {symbol}: {e}")
 
 async def check_solo_volatility_for_symbols(api: ExchangeAPI, symbols_config):
     session = await SessionManager.get_session()
@@ -283,7 +306,8 @@ async def check_solo_volatility_for_symbols(api: ExchangeAPI, symbols_config):
                 if get_cached_data(cache_key, _api_cache) is None:
                     await TelegramManager.send_message(TOKEN, CHAT_IDS, msg, use_markdown=False)
                     set_cache_data(cache_key, True, 120, _api_cache)
-        except: pass
+        except Exception as e:
+            logger.warning(f"[{api.exchange_name.upper()}] solo_volatility check failed for {symbol}: {e}")
 
 def parse_token_range(tokens_transactions):
     if not tokens_transactions or tokens_transactions == 0: return None
@@ -350,9 +374,11 @@ async def check_token_transactions_for_symbols(api: ExchangeAPI, symbols_config)
                         for chat_id in CHAT_IDS:
                             try:
                                 if bot: await bot.send_message(chat_id=chat_id, text=msg)
-                            except: pass
+                            except Exception as te:
+                                logger.error(f"Telegram error: {te}")
                         set_cache_data(cache_key, current_time, 300, _api_cache)
-        except: pass
+        except Exception as e:
+            logger.warning(f"[{api.exchange_name.upper()}] token_transactions check failed for {symbol}: {e}")
 
 async def check_volume_rest_for_exchange(exchange_doc: Dict):
     exchange_name = exchange_doc.get("exchange", "bybit")
@@ -362,7 +388,7 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
     heartbeat_counter = 0
     while True:
         try:
-            all_configs = get_all_exchanges_config_from_mongo()
+            all_configs = await get_all_exchanges_config_from_mongo()
             current_doc = next((d for d in all_configs if d.get("exchange", "bybit") == exchange_name), exchange_doc)
             watchlist = get_watchlist_for_exchange(current_doc)
             token_config = get_token_config_for_exchange(current_doc)
@@ -467,7 +493,7 @@ async def run_all_exchange_monitors():
     while True:
         try:
             # Re-fetch configurations to pick up new exchanges
-            all_exchange_configs = get_all_exchanges_config_from_mongo()
+            all_exchange_configs = await get_all_exchanges_config_from_mongo()
             current_exchanges = set()
             
             if all_exchange_configs:
