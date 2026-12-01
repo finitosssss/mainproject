@@ -31,7 +31,6 @@
 | `telegram_tracker.py` | User-аккаунты Telegram (Telethon) слушают сообщения от заданных отправителей и пересылают алерт ботом | ✅ работает |
 | `funding_monitor.py` | Ставка фандинга ниже порога в окне перед расчётом | ⏸ выключен |
 | `hedge_strategy.py` | Риск ликвидации и невыгодность хеджа long/short | ⏸ выключен |
-| `trading_tools.py` | «Flash Crush»: волатильность + объём + RSI/MACD | ⏸ выключен |
 | `unique_strategy.py` | «1-часовая манипуляция» и «Spot/Futures Pump» | ⏸ выключен |
 
 Вспомогательные скрипты:
@@ -78,13 +77,11 @@ MONGO_URI=mongodb://...
 MONGO_DB_NAME_VOLUME_TRACKER=...      MONGO_COLLECTION_NAME_VOLUME_TRACKER=...
 MONGO_DB_NAME_FUNDING_MONITOR=...     MONGO_COLLECTION_NAME_FUNDING_MONITOR=...
 MONGO_DB_NAME_HEDGE_STRATEGY=...      MONGO_COLLECTION_NAME_HEDGE_STRATEGY=...
-MONGO_DB_NAME_TRADING_TOOLS=...       MONGO_COLLECTION_NAME_TRADING_TOOLS=...
 MONGO_DB_NAME_UNIQUE_STRATEGY=...     MONGO_COLLECTION_NAME_UNIQUE_STRATEGY=...
 
 # Токены ботов и чаты для алертов
 VOLUME_TRACKER_TOKEN=...              VOLUME_TRACKER_CHAT_IDS=-100...,-100...
 TELEGRAM_TRACKER_BOT_TOKEN=...        TELEGRAM_TRACKER_CHAT_IDS=123...,456...
-TRADING_TOOLS_TOKEN=...               TRADING_TOOLS_CHAT_IDS=-100...
 UNIQUE_STRATEGY_TOKEN=...             UNIQUE_STRATEGY_CHAT_IDS=-100...
 FUNDING_BOT_TOKEN=...
 HEDGE_BOT_TOKEN=...
@@ -232,25 +229,6 @@ BYBIT_API_SECRET=...
 }
 ```
 
-### ⚡ Trading Tools (Flash Crush)
-
-```json
-{
-  "global_tracking": true,
-  "flash_crush_strategy": [
-    {
-      "symbol": "BTCUSDT",
-      "enabled": true,
-      "timeframe": 1,                   // таймфрейм в минутах
-      "min_volatility": 0.002,
-      "volume": 30000,                  // мин. объём (в токенах)
-      "rsi": "on",  "rsi_low": 30, "rsi_high": 70,
-      "macd": "on", "macd_signal_type": "crossover"  // crossover | divergence | zero_cross
-    }
-  ]
-}
-```
-
 ---
 
 ## ☁️ Деплой в Azure
@@ -285,11 +263,10 @@ mainproject/
     ├── src/
     │   ├── main.py          # точка входа
     │   ├── volume_tracker.py, telegram_tracker.py, funding_monitor.py,
-    │   ├── hedge_strategy.py, trading_tools.py, unique_strategy.py
+    │   ├── hedge_strategy.py, unique_strategy.py
     │   ├── setup_accounts.py, test_notification.py
     │   └── utils/
     │       ├── exchanges.py     # ExchangeAPI + адаптеры бирж
-    │       ├── calculations.py  # волатильность, RSI, MACD
     │       ├── http.py          # общая aiohttp-сессия, fetch_json
     │       ├── telegram.py      # TelegramManager, escape_markdown
     │       └── logger.py

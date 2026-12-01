@@ -19,12 +19,10 @@ mainproject-main/
     │   ├── test_notification.py # ручная проверка отправки алерта
     │   ├── funding_monitor.py  # ставки фандинга ниже порога перед расчётом (сейчас выключен)
     │   ├── hedge_strategy.py   # риск ликвидации и доходность хеджа long/short (выключен)
-    │   ├── trading_tools.py    # Flash Crush: волатильность + объём + RSI/MACD (выключен)
     │   ├── unique_strategy.py  # 1h-манипуляция, spot/futures pump (выключен)
     │   └── utils/
     │       ├── exchanges.py  # ExchangeAPI + адаптеры: Bybit, Binance, OKX, Bitmart, Bitget, BingX,
     │       │                 #   MEXC, KuCoin, Gate, HTX, Hyperliquid, Asterdex; фабрика get_exchange_api()
-    │       ├── calculations.py # волатильность, RSI, MACD
     │       ├── http.py       # общий aiohttp SessionManager + fetch_json
     │       ├── telegram.py   # TelegramManager, escape_markdown
     │       └── logger.py
