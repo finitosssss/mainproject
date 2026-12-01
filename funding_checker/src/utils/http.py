@@ -21,9 +21,3 @@ class SessionManager:
         if cls._session and not cls._session.closed:
             await cls._session.close()
             logger.info("Global aiohttp.ClientSession closed.")
-
-async def fetch_json(url: str, params=None, headers=None) -> dict:
-    session = await SessionManager.get_session()
-    async with session.get(url, params=params, headers=headers) as response:
-        response.raise_for_status()
-        return await response.json()

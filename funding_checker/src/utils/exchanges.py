@@ -1,10 +1,7 @@
 import aiohttp
-import asyncio
-import json
 import time
 import logging
-from typing import Dict, List, Optional, Tuple, Set, Any
-from datetime import datetime
+from typing import List, Optional, Tuple, Set, Any
 
 logger = logging.getLogger(__name__)
 
@@ -12,8 +9,6 @@ class ExchangeAPI:
     """Base class for all exchange API implementations."""
     def __init__(self, exchange_name: str):
         self.exchange_name = exchange_name
-        self.ws_url = ""
-        self.max_ws_subscriptions = 100
 
     async def get_available_symbols(self, session: aiohttp.ClientSession, category: str = "spot") -> Set[str]:
         raise NotImplementedError
@@ -35,13 +30,6 @@ class ExchangeAPI:
     async def get_server_time(self, session: aiohttp.ClientSession) -> float:
         return time.time()
 
-    def get_ws_subscription_msg(self, symbols: List[str]) -> List[Any]:
-        raise NotImplementedError
-
-    def parse_ws_orderbook_msg(self, msg_data: str, watchlist: List[str]) -> Tuple[Optional[str], List[Tuple[float, float]], List[Tuple[float, float]]]:
-        """Returns (symbol, bids, asks)."""
-        raise NotImplementedError
-
     # New methods for funding rates and futures prices
     async def fetch_funding_rate(self, session: aiohttp.ClientSession, symbol: str) -> Tuple[Optional[float], Optional[int]]:
         """Returns (funding_rate_in_percent, next_funding_time_ms)."""
@@ -54,8 +42,6 @@ class ExchangeAPI:
 class BybitAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("bybit")
-        self.ws_url = "wss://stream.bybit.com/v5/public/spot"
-        self.max_ws_subscriptions = 500
 
     async def get_available_symbols(self, session, category="spot"):
         url = f"https://api.bybit.com/v5/market/instruments-info?category={category}"
@@ -106,22 +92,6 @@ class BybitAPI(ExchangeAPI):
         except: pass
         return time.time()
 
-    def get_ws_subscription_msg(self, symbols):
-        return [{"op": "subscribe", "args": [f"orderbook.1.{s}"]} for s in symbols]
-
-    def parse_ws_orderbook_msg(self, msg_data, watchlist):
-        try:
-            data = json.loads(msg_data)
-            if data.get("topic", "").startswith("orderbook.1."):
-                symbol = data["topic"].split(".")[-1]
-                if symbol not in watchlist: return None, [], []
-                orderbook = data.get("data", {})
-                bids = [(float(b[0]), float(b[1])) for b in orderbook.get("b", [])]
-                asks = [(float(a[0]), float(a[1])) for a in orderbook.get("a", [])]
-                return symbol, bids, asks
-        except Exception: pass
-        return None, [], []
-
     async def fetch_funding_rate(self, session, symbol):
         url = f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={symbol}USDT"
         try:
@@ -148,8 +118,6 @@ class BybitAPI(ExchangeAPI):
 class BinanceAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("binance")
-        self.ws_url = "wss://stream.binance.com:9443/ws"
-        self.max_ws_subscriptions = 100
 
     async def get_available_symbols(self, session, category="spot"):
         if category == "spot":
@@ -210,23 +178,6 @@ class BinanceAPI(ExchangeAPI):
         except: pass
         return time.time()
 
-    def get_ws_subscription_msg(self, symbols):
-        streams = [f"{s.lower()}@depth5@100ms" for s in symbols]
-        return [{"method": "SUBSCRIBE", "params": streams, "id": 1}]
-
-    def parse_ws_orderbook_msg(self, msg_data, watchlist):
-        try:
-            data = json.loads(msg_data)
-            if "stream" in data and "data" in data:
-                symbol = data["stream"].split("@")[0].upper()
-                if symbol not in watchlist: return None, [], []
-                orderbook = data["data"]
-                bids = [(float(b[0]), float(b[1])) for b in orderbook.get("bids", [])]
-                asks = [(float(a[0]), float(a[1])) for a in orderbook.get("asks", [])]
-                return symbol, bids, asks
-        except Exception: pass
-        return None, [], []
-
     async def fetch_funding_rate(self, session, symbol):
         url = f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={symbol}USDT"
         try:
@@ -252,8 +203,6 @@ class BinanceAPI(ExchangeAPI):
 class OKXAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("okx")
-        self.ws_url = "wss://ws.okx.com:8443/ws/v5/public"
-        self.max_ws_subscriptions = 100
 
     async def get_available_symbols(self, session, category="spot"):
         inst_type = "SPOT" if category == "spot" else "SWAP"
@@ -311,23 +260,6 @@ class OKXAPI(ExchangeAPI):
         except: pass
         return time.time()
 
-    def get_ws_subscription_msg(self, symbols):
-        args = [{"channel": "books5", "instId": s} for s in symbols]
-        return [{"op": "subscribe", "args": args}]
-
-    def parse_ws_orderbook_msg(self, msg_data, watchlist):
-        try:
-            data = json.loads(msg_data)
-            if "arg" in data and "data" in data and data.get("action") in ["snapshot", "update"]:
-                symbol = data["arg"].get("instId")
-                if symbol not in watchlist: return None, [], []
-                orderbook_data = data["data"][0] if len(data["data"]) > 0 else {}
-                bids = [(float(b[0]), float(b[1])) for b in orderbook_data.get("bids", [])]
-                asks = [(float(a[0]), float(a[1])) for a in orderbook_data.get("asks", [])]
-                return symbol, bids, asks
-        except Exception: pass
-        return None, [], []
-
     async def fetch_funding_rate(self, session, symbol):
         url = f"https://www.okx.com/api/v5/public/funding-rate?instId={symbol}-USDT-SWAP"
         try:
@@ -354,8 +286,6 @@ class OKXAPI(ExchangeAPI):
 class BitmartAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("bitmart")
-        self.ws_url = "wss://ws-manager-compress.bitmart.com/api?protocol=1.1"
-        self.max_ws_subscriptions = 50
 
     async def get_available_symbols(self, session, category="spot"):
         url = "https://api-cloud.bitmart.com/spot/v1/symbols/details"
@@ -411,22 +341,6 @@ class BitmartAPI(ExchangeAPI):
         except: pass
         return time.time()
 
-    def get_ws_subscription_msg(self, symbols):
-        return [{"op": "subscribe", "args": [f"spot/depth5:{s}"]} for s in symbols]
-
-    def parse_ws_orderbook_msg(self, msg_data, watchlist):
-        try:
-            data = json.loads(msg_data)
-            if data.get("table") == "spot/depth5" and "data" in data and len(data["data"]) > 0:
-                item = data["data"][0]
-                symbol = item.get("symbol")
-                if symbol not in watchlist: return None, [], []
-                bids = [(float(b[0]), float(b[1])) for b in item.get("bids", [])]
-                asks = [(float(a[0]), float(a[1])) for a in item.get("asks", [])]
-                return symbol, bids, asks
-        except Exception: pass
-        return None, [], []
-
     async def fetch_funding_rate(self, session, symbol):
         # Bitmart Futures V2 API
         url = f"https://api-cloud-v2.bitmart.com/contract/public/funding-rate?symbol={symbol}"
@@ -446,8 +360,6 @@ class BitmartAPI(ExchangeAPI):
 class BitgetAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("bitget")
-        self.ws_url = "wss://ws.bitget.com/v2/ws/public"
-        self.max_ws_subscriptions = 50
 
     async def get_available_symbols(self, session, category="spot"):
         if category == "spot":
@@ -507,23 +419,6 @@ class BitgetAPI(ExchangeAPI):
         except: pass
         return time.time()
 
-    def get_ws_subscription_msg(self, symbols):
-        args = [{"instType": "SP", "channel": "books5", "instId": s} for s in symbols]
-        return [{"op": "subscribe", "args": args}]
-
-    def parse_ws_orderbook_msg(self, msg_data, watchlist):
-        try:
-            data = json.loads(msg_data)
-            if data.get("action") == "snapshot" and "arg" in data and "data" in data and len(data["data"]) > 0:
-                symbol = data["arg"].get("instId")
-                if symbol not in watchlist: return None, [], []
-                orderbook_data = data["data"][0]
-                bids = [(float(b[0]), float(b[1])) for b in orderbook_data.get("bids", [])]
-                asks = [(float(a[0]), float(a[1])) for a in orderbook_data.get("asks", [])]
-                return symbol, bids, asks
-        except Exception: pass
-        return None, [], []
-
     async def fetch_funding_rate(self, session, symbol):
         url = f"https://api.bitget.com/api/mix/v1/market/ticker?symbol={symbol}USDT_UMCBL"
         try:
@@ -551,8 +446,6 @@ class BitgetAPI(ExchangeAPI):
 class BingXAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("bingx")
-        self.ws_url = "wss://open-api-ws.bingx.com/market"
-        self.max_ws_subscriptions = 50
 
     async def get_available_symbols(self, session, category="spot"):
         if category == "spot":
@@ -611,23 +504,6 @@ class BingXAPI(ExchangeAPI):
                     return float(data.get("data", {}).get("serverTime", time.time() * 1000)) / 1000.0
         except: pass
         return time.time()
-
-    def get_ws_subscription_msg(self, symbols):
-        return [{"id": s, "reqType": "sub", "dataType": f"{s}@depth10"} for s in symbols]
-
-    def parse_ws_orderbook_msg(self, msg_data, watchlist):
-        try:
-            data = json.loads(msg_data)
-            datatype = data.get("dataType", "")
-            if "@depth10" in datatype and "data" in data:
-                symbol = datatype.split("@")[0]
-                if symbol not in watchlist: return None, [], []
-                orderbook_data = data["data"]
-                bids = [(float(b[0]), float(b[1])) for b in orderbook_data.get("bids", [])]
-                asks = [(float(a[0]), float(a[1])) for a in orderbook_data.get("asks", [])]
-                return symbol, bids, asks
-        except Exception: pass
-        return None, [], []
 
     async def fetch_funding_rate(self, session, symbol):
         # BingX Swap V2 API

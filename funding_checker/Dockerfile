@@ -13,9 +13,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY src/ ./src/
 
 
-ENV MONGO_DB_NAME=combined_config
-ENV MONGO_COLLECTION_NAME=combined_config_collection
-
 ENV MONGO_DB_NAME_VOLUME_TRACKER=volume_tracker
 ENV MONGO_COLLECTION_NAME_VOLUME_TRACKER=exchange_configs
 
