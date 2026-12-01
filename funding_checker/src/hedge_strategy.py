@@ -136,7 +136,9 @@ async def get_funding_rate(exchange_name, symbol):
         # Адаптер сам строит символ биржи из базового токена
         api = get_exchange_api(exchange_name)
         session = await SessionManager.get_session()
-        return await api.fetch_funding_rate(session, symbol)
+        # Вызывающему коду нужна только ставка (он делает float()); время расчёта здесь не используется
+        rate, _next_time = await api.fetch_funding_rate(session, symbol)
+        return rate
     except Exception as e:
         logger.error(f"Error fetching funding rate from {exchange_name} for {symbol}: {e}")
     return None

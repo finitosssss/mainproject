@@ -128,17 +128,14 @@ def _fetch_exchanges_config_from_mongo() -> Optional[List[Dict]]:
 def format_symbol_for_exchange(symbol: str, exchange: str) -> str:
     if not symbol: return symbol
     exchange = exchange.lower().strip()
-    # OKX, KuCoin and BingX common format: EDGE-USDT
-    if exchange in ["okx", "kucoin", "bingx"]:
+    # OKX and BingX common format: EDGE-USDT
+    if exchange in ["okx", "bingx"]:
         if "USDT" in symbol and "-" not in symbol:
             return symbol.replace("USDT", "-USDT")
-    # MEXC, Gate and Bitmart often use underscore: EDGE_USDT
-    if exchange in ["mexc", "gate", "bitmart"]:
+    # Gate uses underscore: EDGE_USDT
+    if exchange == "gate":
         if "USDT" in symbol and "_" not in symbol:
             return symbol.replace("USDT", "_USDT")
-    # HTX uses lowercase: edgeusdt
-    if exchange == "htx":
-        return symbol.lower()
     # Hyperliquid Spot uses just the base name: EDGE
     if exchange == "hyperliquid":
         if "USDT" in symbol:
@@ -410,7 +407,9 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
     exchange_name = exchange_doc.get("exchange", "bybit")
     try:
         api = get_exchange_api(exchange_name)
-    except ValueError as e: return
+    except ValueError as e:
+        logger.warning(f"[{exchange_name.upper()}] биржа не поддерживается, мониторинг не запущен: {e}")
+        return
     heartbeat_counter = 0
     while True:
         try:

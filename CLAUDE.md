@@ -20,8 +20,8 @@ mainproject-main/
     │   ├── funding_monitor.py  # ставки фандинга ниже порога перед расчётом (сейчас выключен)
     │   ├── hedge_strategy.py   # риск ликвидации и доходность хеджа long/short (выключен)
     │   └── utils/
-    │       ├── exchanges.py  # ExchangeAPI + адаптеры: Bybit, Binance, OKX, Bitmart, Bitget, BingX,
-    │       │                 #   MEXC, KuCoin, Gate, HTX, Hyperliquid, Asterdex; фабрика get_exchange_api()
+    │       ├── exchanges.py  # ExchangeAPI + адаптеры: Bybit, Binance, OKX, Bitget, BingX,
+    │       │                 #   Gate, Hyperliquid, Asterdex; фабрика get_exchange_api()
     │       ├── http.py       # общий aiohttp SessionManager + fetch_json
     │       ├── telegram.py   # TelegramManager, escape_markdown
     │       └── logger.py

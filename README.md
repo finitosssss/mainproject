@@ -38,7 +38,7 @@
 - `test_notification.py` — ручная проверка отправки алерта.
 
 **Поддерживаемые биржи** (`utils/exchanges.py`, фабрика `get_exchange_api()`):
-Bybit, Binance, OKX, Bitget, Bitmart, BingX, MEXC, KuCoin, Gate, HTX, Hyperliquid, Asterdex.
+Bybit, Binance, OKX, Bitget, BingX, Gate, Hyperliquid, Asterdex.
 Используются только публичные read-only эндпоинты.
 
 ---
