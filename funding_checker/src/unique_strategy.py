@@ -96,7 +96,12 @@ def get_unique_strategy_config(config_key="1hour_manipulation"):
         client.close()
         
         if not doc:
-            logger.warning(f"No document found with global_tracking: True in {DB_NAME}.{COLLECTION_NAME}")
+            # Only log once every 10 minutes to reduce noise
+            now = time.time()
+            last_warn = _config_cache.get("_last_warning_time", 0)
+            if now - last_warn > 600:
+                logger.info(f"No document found with global_tracking: True in {DB_NAME}.{COLLECTION_NAME}. Skipping checks.")
+                _config_cache["_last_warning_time"] = now
             return []
             
         logger.info(f"Config for {config_key} successfully fetched. Available keys in doc: {list(doc.keys())}")

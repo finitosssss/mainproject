@@ -301,7 +301,7 @@ class OKXAPI(ExchangeAPI):
         except: return None, None, None, None
 
     async def get_server_time(self, session):
-        url = "https://www.okx.com/api/v5/public/system-time"
+        url = "https://www.okx.com/api/v5/public/time"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:

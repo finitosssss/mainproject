@@ -23,7 +23,8 @@ def generate_yaml(template_path, env_path, output_path, acr_password):
         "UNIQUE_STRATEGY_TOKEN", "UNIQUE_STRATEGY_CHAT_IDS",
         "MONGO_DB_NAME_UNIQUE_STRATEGY", "MONGO_COLLECTION_NAME_UNIQUE_STRATEGY",
         "FUNDING_BOT_TOKEN", "HEDGE_BOT_TOKEN", "TELEGRAM_CHAT_ID",
-        "BYBIT_API_KEY", "BYBIT_API_SECRET"
+        "BYBIT_API_KEY", "BYBIT_API_SECRET",
+        "TELEGRAM_TRACKER_BOT_TOKEN", "TELEGRAM_TRACKER_CHAT_IDS"
     ]
     
     final_env = []

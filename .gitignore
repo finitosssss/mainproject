@@ -8,3 +8,5 @@ __pycache__/
 debug_log.txt
 funding_checker/final_deployment.yaml
 funding_checker/deployment_template.yaml
+*.session
+*.session-journal

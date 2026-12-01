@@ -68,17 +68,34 @@ def get_all_exchanges_config_from_mongo() -> List[Dict]:
         docs = list(collection.find({"global_tracking": True}))
         client.close()
         
-        results = []
+        exchange_tokens = {}
         for doc in docs:
-            # Support both string and list of exchanges
-            exchanges = doc.get("exchange", doc.get("exchanges", "bybit"))
-            if isinstance(exchanges, str):
-                exchanges = [exchanges]
-            
-            for ex in exchanges:
-                new_doc = doc.copy()
-                new_doc["exchange"] = ex.lower().strip()
-                results.append(new_doc)
+            tokens = doc.get("tokens", [])
+            doc_exchanges = doc.get("exchange", doc.get("exchanges", "bybit"))
+            if isinstance(doc_exchanges, str):
+                doc_exchanges = [doc_exchanges]
+                
+            for token in tokens:
+                if isinstance(token, str):
+                    token_exchanges = doc_exchanges
+                else:
+                    token_exchanges = token.get("exchanges", doc_exchanges)
+                    if isinstance(token_exchanges, str):
+                        token_exchanges = [token_exchanges]
+                
+                for ex in token_exchanges:
+                    ex_clean = ex.lower().strip()
+                    if ex_clean not in exchange_tokens:
+                        exchange_tokens[ex_clean] = []
+                    exchange_tokens[ex_clean].append(token)
+                    
+        results = []
+        for ex, tokens in exchange_tokens.items():
+            results.append({
+                "exchange": ex,
+                "global_tracking": True,
+                "tokens": tokens
+            })
             
         set_cache_data("all_exchange_configs", results, CONFIG_CACHE_TTL, _config_cache)
         return results
@@ -386,41 +403,33 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
                     cfg = token_config.get(symbol)
                     if not cfg: continue
                     
-                    cache_key = f"{api.exchange_name}_trades_{symbol}_1000"
-                    trades = get_cached_data(cache_key, _api_cache)
-                    if trades is None:
-                        trades = await api.fetch_recent_trades(session, symbol, 1000)
-                        set_cache_data(cache_key, trades, CACHE_TTL, _api_cache)
-                    if not trades: continue
-                        
-                    min_vol = 0.0
-                    v_count = 0
-                    trade_ts_range = []
-                    for t in trades:
-                        p, s, ts, side = api.parse_trade(t)
-                        if ts: trade_ts_range.append(ts)
-                        if ts and p and s and min_start_ms <= ts <= min_end_ms:
-                            min_vol += s * p
-                            v_count += 1
-                    
-                    if trade_ts_range:
-                        logger.debug(f"[{api.exchange_name.upper()}] {symbol} trade TS range: {min(trade_ts_range)} to {max(trade_ts_range)} (need {min_start_ms}-{min_end_ms})")
-                    
                     candles = await api.fetch_klines(session, symbol, "1", 5)
+                    if not candles: continue
+                    
                     volatility = None
-                    if candles:
-                        cand_ts = []
-                        for c in candles:
-                            ts, o, h, l, cl, _ = api.parse_kline(c)
-                            if ts is not None: cand_ts.append(ts)
-                            if ts is not None and min_start_ms - 30000 <= ts <= min_start_ms + 30000:
-                                if l and h and l > 0: volatility = (h - l) / l
-                                break
-                        logger.debug(f"[{api.exchange_name.upper()}] {symbol} candle TS found: {cand_ts}")
+                    min_vol = 0.0
+                    candle_found = False
+                    
+                    cand_ts = []
+                    for c in candles:
+                        ts, o, h, l, cl, v = api.parse_kline(c)
+                        if ts is not None: cand_ts.append(ts)
+                        if ts is not None and min_start_ms - 30000 <= ts <= min_start_ms + 30000:
+                            candle_found = True
+                            if l and h and l > 0: 
+                                volatility = (h - l) / l
+                            if v is not None and cl is not None:
+                                min_vol = v * cl
+                            break
+                    
+                    logger.debug(f"[{api.exchange_name.upper()}] {symbol} candle TS found: {cand_ts}")
+                    if not candle_found:
+                        logger.warning(f"[{api.exchange_name.upper()}] {symbol}: No candle found for target minute {time.strftime('%Y-%m-%d %H:%M', time.gmtime(min_start))}")
+                        continue
   
                     if (min_vol > cfg["minute_volume"]) and (volatility is not None and volatility <= cfg["volatility"]):
                         msg = f"🚨 [{api.exchange_name.upper()}] АНОМАЛЬНАЯ АКТИВНОСТЬ!\n\n"
-                        msg += f"{symbol}: объем за минуту {time.strftime('%Y-%m-%d %H:%M', time.gmtime(min_start))} = {min_vol:.2f} $ ({v_count} сделок)\n"
+                        msg += f"{symbol}: объем за минуту {time.strftime('%Y-%m-%d %H:%M', time.gmtime(min_start))} = {min_vol:.2f} $\n"
                         
                         volty_str = f"{volatility:.4%}" if volatility is not None else "N/A"
                         threshold_str = f"{cfg['volatility']:.4%}" if cfg.get('volatility') is not None else "N/A"
@@ -448,7 +457,9 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
                     for k in exp: del d[k]
         except Exception as e:
             logger.error(f'Error in volume_tracker loop: {e}', exc_info=True)
-        sleep_time = 60 - (int(time.time()) % 60)
+        sleep_time = 65 - (int(time.time()) % 60)
+        if sleep_time > 60:
+            sleep_time -= 60
         await asyncio.sleep(max(sleep_time, 1))
 
 async def run_all_exchange_monitors():
@@ -457,17 +468,29 @@ async def run_all_exchange_monitors():
         try:
             # Re-fetch configurations to pick up new exchanges
             all_exchange_configs = get_all_exchanges_config_from_mongo()
-            if not all_exchange_configs:
+            current_exchanges = set()
+            
+            if all_exchange_configs:
+                for config in all_exchange_configs:
+                    exchange_name = config.get("exchange", "bybit").lower().strip()
+                    current_exchanges.add(exchange_name)
+                    
+                    # If monitor not active or was crashed/finished, start it
+                    if exchange_name not in _active_monitors or _active_monitors[exchange_name].done():
+                        logger.info(f"Starting monitor task for {exchange_name.upper()}...")
+                        task = asyncio.create_task(check_volume_rest_for_exchange(config))
+                        _active_monitors[exchange_name] = task
+            else:
                 logger.warning("No exchange configurations found in MongoDB.")
-                all_exchange_configs = [{'exchange': 'bybit'}]
                 
-            for config in all_exchange_configs:
-                exchange_name = config.get("exchange", "bybit").lower().strip()
-                # If monitor not active or was crashed/finished, start it
-                if exchange_name not in _active_monitors or _active_monitors[exchange_name].done():
-                    logger.info(f"Starting monitor task for {exchange_name.upper()}...")
-                    task = asyncio.create_task(check_volume_rest_for_exchange(config))
-                    _active_monitors[exchange_name] = task
+            # Cleanup: Stop monitors for exchanges that are no longer in config
+            active_names = list(_active_monitors.keys())
+            for name in active_names:
+                if name not in current_exchanges:
+                    logger.info(f"Stopping monitor task for {name.upper()} (removed from config)...")
+                    _active_monitors[name].cancel()
+                    del _active_monitors[name]
+                    
         except Exception as e:
             logger.error(f"Error in monitor manager: {e}")
             

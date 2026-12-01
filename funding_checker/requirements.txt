@@ -3,3 +3,5 @@ python-telegram-bot
 pymongo
 aiohttp
 python-dotenv
+telethon
+pyyaml
