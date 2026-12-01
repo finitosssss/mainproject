@@ -32,11 +32,12 @@ class ExchangeAPI:
 
     # New methods for funding rates and futures prices
     async def fetch_funding_rate(self, session: aiohttp.ClientSession, symbol: str) -> Tuple[Optional[float], Optional[int]]:
-        """Returns (funding_rate_in_percent, next_funding_time_ms)."""
+        """symbol — базовый токен ("BTC"); адаптер сам строит символ USDT-перпетуала биржи.
+        Returns (funding_rate_in_percent, next_funding_time_ms)."""
         raise NotImplementedError
 
     async def fetch_ticker_price(self, session: aiohttp.ClientSession, symbol: str) -> Optional[float]:
-        """Returns last price."""
+        """symbol — базовый токен ("BTC"). Returns last price of the USDT perpetual."""
         raise NotImplementedError
 
 class BybitAPI(ExchangeAPI):
@@ -268,7 +269,8 @@ class OKXAPI(ExchangeAPI):
                     data = await resp.json()
                     item = data["data"][0]
                     rate = float(item["fundingRate"]) * 100
-                    next_time = int(item.get("nextFundingTime", 0))
+                    # fundingTime — ближайший расчёт; nextFundingTime — следующий после него (+8 ч)
+                    next_time = int(item.get("fundingTime", 0))
                     return rate, next_time
         except Exception: pass
         return None, None
@@ -343,19 +345,29 @@ class BitmartAPI(ExchangeAPI):
 
     async def fetch_funding_rate(self, session, symbol):
         # Bitmart Futures V2 API
-        url = f"https://api-cloud-v2.bitmart.com/contract/public/funding-rate?symbol={symbol}"
+        url = f"https://api-cloud-v2.bitmart.com/contract/public/funding-rate?symbol={symbol}USDT"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     if data.get("code") == 1000:
                         item = data["data"]
-                        rate = float(item["funding_rate"]) * 100
-                        # Bitmart returns funding_time as timestamp ms
+                        rate = float(item.get("rate_value", item.get("funding_rate"))) * 100
                         next_time = int(item.get("funding_time", 0))
                         return rate, next_time
         except Exception: pass
         return None, None
+
+    async def fetch_ticker_price(self, session, symbol):
+        url = f"https://api-cloud-v2.bitmart.com/contract/public/details?symbol={symbol}USDT"
+        try:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data.get("code") == 1000:
+                        return float(data["data"]["symbols"][0]["last_price"])
+        except Exception: pass
+        return None
 
 class BitgetAPI(ExchangeAPI):
     def __init__(self):
@@ -420,26 +432,33 @@ class BitgetAPI(ExchangeAPI):
         return time.time()
 
     async def fetch_funding_rate(self, session, symbol):
-        url = f"https://api.bitget.com/api/mix/v1/market/ticker?symbol={symbol}USDT_UMCBL"
+        # V1 API отключён Bitget — используем V2
+        base = "https://api.bitget.com/api/v2/mix/market"
+        params = f"symbol={symbol}USDT&productType=USDT-FUTURES"
         try:
-            async with session.get(url) as resp:
+            async with session.get(f"{base}/ticker?{params}") as resp:
+                if resp.status != 200: return None, None
+                data = await resp.json()
+                if data.get("code") != "00000" or not data.get("data"): return None, None
+                rate = float(data["data"][0]["fundingRate"]) * 100
+            next_time = 0
+            async with session.get(f"{base}/funding-time?{params}") as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    if data.get("code") == "00000":
-                        rate = float(data["data"]["fundingRate"]) * 100
-                        next_time = int(data["data"].get("nextFundingTime", 0))
-                        return rate, next_time
+                    if data.get("code") == "00000" and data.get("data"):
+                        next_time = int(data["data"][0].get("nextFundingTime", 0))
+            return rate, next_time
         except Exception: pass
         return None, None
 
     async def fetch_ticker_price(self, session, symbol):
-        url = f"https://api.bitget.com/api/mix/v1/market/ticker?symbol={symbol}USDT_UMCBL"
+        url = f"https://api.bitget.com/api/v2/mix/market/ticker?symbol={symbol}USDT&productType=USDT-FUTURES"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    if data.get("code") == "00000":
-                        return float(data["data"]["lastPr"])
+                    if data.get("code") == "00000" and data.get("data"):
+                        return float(data["data"][0]["lastPr"])
         except Exception: pass
         return None
 
@@ -507,7 +526,7 @@ class BingXAPI(ExchangeAPI):
 
     async def fetch_funding_rate(self, session, symbol):
         # BingX Swap V2 API
-        url = f"https://open-api.bingx.com/openApi/swap/v2/quote/premiumIndex?symbol={symbol}"
+        url = f"https://open-api.bingx.com/openApi/swap/v2/quote/premiumIndex?symbol={symbol}-USDT"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
@@ -519,6 +538,17 @@ class BingXAPI(ExchangeAPI):
                         return rate, next_time
         except Exception: pass
         return None, None
+
+    async def fetch_ticker_price(self, session, symbol):
+        url = f"https://open-api.bingx.com/openApi/swap/v2/quote/price?symbol={symbol}-USDT"
+        try:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data.get("code") == 0:
+                        return float(data["data"]["price"])
+        except Exception: pass
+        return None
 
 class MEXCAPI(ExchangeAPI):
     def __init__(self):
@@ -565,14 +595,14 @@ class MEXCAPI(ExchangeAPI):
         except: return None, None, None, None
 
     async def fetch_funding_rate(self, session, symbol):
-        url = f"https://contract.mexc.com/api/v1/contract/funding_rate?symbol={symbol}_USDT"
+        url = f"https://contract.mexc.com/api/v1/contract/funding_rate/{symbol}_USDT"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    item = data["data"][0]
+                    item = data["data"]
                     rate = float(item["fundingRate"]) * 100
-                    next_time = int(item.get("nextFundingTime", 0))
+                    next_time = int(item.get("nextSettleTime", 0))
                     return rate, next_time
         except Exception: pass
         return None, None
@@ -635,20 +665,26 @@ class KuCoinAPI(ExchangeAPI):
         except: return None, None, None, None
 
     async def fetch_funding_rate(self, session, symbol):
-        url = f"https://api-futures.kucoin.com/api/v1/funding-rate/{symbol}USDTM/current"
+        url = f"https://api-futures.kucoin.com/api/v1/funding-rate/{self._futures_symbol(symbol)}/current"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     item = data["data"]
                     rate = float(item["value"]) * 100
-                    next_time = int(item.get("timePoint", 0))
+                    # timePoint — начало текущего периода, fundingTime — следующий расчёт
+                    next_time = int(item.get("fundingTime", 0))
                     return rate, next_time
         except Exception: pass
         return None, None
 
+    @staticmethod
+    def _futures_symbol(symbol):
+        # На фьючерсах KuCoin биткоин называется XBT
+        return f"{'XBT' if symbol.upper() == 'BTC' else symbol}USDTM"
+
     async def fetch_ticker_price(self, session, symbol):
-        url = f"https://api-futures.kucoin.com/api/v1/ticker?symbol={symbol}USDTM"
+        url = f"https://api-futures.kucoin.com/api/v1/ticker?symbol={self._futures_symbol(symbol)}"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
@@ -702,7 +738,7 @@ class GateAPI(ExchangeAPI):
         except: return None, None, None, None
 
     async def fetch_funding_rate(self, session, symbol):
-        url = f"https://api.gateio.ws/api/v4/futures/usdt/contracts/{symbol}"
+        url = f"https://api.gateio.ws/api/v4/futures/usdt/contracts/{symbol}_USDT"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
@@ -714,7 +750,7 @@ class GateAPI(ExchangeAPI):
         return None, None
 
     async def fetch_ticker_price(self, session, symbol):
-        url = f"https://api.gateio.ws/api/v4/futures/usdt/tickers?contract={symbol}"
+        url = f"https://api.gateio.ws/api/v4/futures/usdt/tickers?contract={symbol}_USDT"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
@@ -773,26 +809,29 @@ class HTXAPI(ExchangeAPI):
         except: return None, None, None, None
 
     async def fetch_funding_rate(self, session, symbol):
-        url = f"https://api.huobi.pro/linear-swap-api/v1/swap_funding_rate?contract_code={symbol}"
+        # USDT-перпетуалы HTX живут на api.hbdm.com, не на api.huobi.pro
+        url = f"https://api.hbdm.com/linear-swap-api/v1/swap_funding_rate?contract_code={symbol}-USDT"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
-                    data = await resp.json()
-                    item = data.get("data", {})
-                    rate = float(item.get("funding_rate", 0)) * 100
-                    next_time = int(item.get("funding_time", 0))
-                    return rate, next_time
+                    # HTX отдаёт JSON с Content-Type text/plain
+                    data = await resp.json(content_type=None)
+                    if data.get("status") == "ok":
+                        item = data.get("data", {})
+                        rate = float(item.get("funding_rate", 0)) * 100
+                        next_time = int(item.get("funding_time", 0))
+                        return rate, next_time
         except Exception: pass
         return None, None
 
     async def fetch_ticker_price(self, session, symbol):
-        url = f"https://api.huobi.pro/linear-swap-api/v1/swap_ticker?contract_code={symbol}"
+        url = f"https://api.hbdm.com/linear-swap-ex/market/detail/merged?contract_code={symbol}-USDT"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    item = data.get("tick", {})
-                    return float(item.get("close", 0))
+                    if data.get("status") == "ok":
+                        return float(data.get("tick", {}).get("close", 0))
         except Exception: pass
         return None
 
@@ -859,7 +898,7 @@ class HyperliquidAPI(ExchangeAPI):
 
     async def fetch_funding_rate(self, session, symbol):
         url = "https://api.hyperliquid.xyz/info"
-        payload = {"type": "metaAndAssetCtx"}
+        payload = {"type": "metaAndAssetCtxs"}
         try:
             async with session.post(url, json=payload) as resp:
                 if resp.status == 200:
@@ -871,15 +910,16 @@ class HyperliquidAPI(ExchangeAPI):
                         if m.get("name") == symbol:
                             ctx = asset_ctxs[i]
                             rate = float(ctx.get("funding", 0)) * 100
-                            # HL doesn't provide exact next funding time in this endpoint, 
-                            # but usually it's every hour.
-                            return rate, int(time.time() * 1000) + 3600000
+                            # Фандинг на Hyperliquid — каждый час ровно в :00; эндпоинт время не отдаёт,
+                            # поэтому берём начало следующего часа (а не «сейчас + 1 ч»)
+                            next_hour_ms = (int(time.time()) // 3600 + 1) * 3600 * 1000
+                            return rate, next_hour_ms
         except Exception: pass
         return None, None
 
     async def fetch_ticker_price(self, session, symbol):
         url = "https://api.hyperliquid.xyz/info"
-        payload = {"type": "metaAndAssetCtx"}
+        payload = {"type": "metaAndAssetCtxs"}
         try:
             async with session.post(url, json=payload) as resp:
                 if resp.status == 200:
@@ -935,7 +975,7 @@ class AsterdexAPI(ExchangeAPI):
         except: return None, None, None, None
 
     async def fetch_funding_rate(self, session, symbol):
-        url = f"https://api.asterdex.com/fapi/v1/premiumIndex?symbol={symbol}"
+        url = f"https://fapi.asterdex.com/fapi/v1/premiumIndex?symbol={symbol}USDT"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
@@ -947,7 +987,7 @@ class AsterdexAPI(ExchangeAPI):
         return None, None
 
     async def fetch_ticker_price(self, session, symbol):
-        url = f"https://api.asterdex.com/fapi/v1/ticker/price?symbol={symbol}"
+        url = f"https://fapi.asterdex.com/fapi/v1/ticker/price?symbol={symbol}USDT"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
