@@ -1,4 +1,6 @@
 import os
+import re
+import html
 import json
 import asyncio
 from datetime import datetime, timedelta, timezone
@@ -21,17 +23,20 @@ HEDGE_BOT_TOKEN = os.getenv("HEDGE_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 CHAT_IDS = [TELEGRAM_CHAT_ID] if TELEGRAM_CHAT_ID else []
  
+def _md_to_html(text: str) -> str:
+    """Сообщения написаны с *жирным* и `кодом`. Раньше они уходили как MarkdownV2 без экранирования,
+    и Telegram отклонял их из-за «.», «-» и т.п. Переводим в HTML с экранированием остального текста."""
+    text = html.escape(text, quote=False)
+    text = re.sub(r"\*(.+?)\*", r"<b>\1</b>", text)
+    return re.sub(r"`(.+?)`", r"<code>\1</code>", text)
+
 async def send_hedge_message(message):
-    try:
-        await TelegramManager.send_message(
-            HEDGE_BOT_TOKEN,
-            CHAT_IDS,
-            "🔵 0.01% Strategy\n\n" + message,
-            parse_mode="MarkdownV2"
-        )
+    delivered = await TelegramManager.send_html(
+        HEDGE_BOT_TOKEN, CHAT_IDS, _md_to_html("🔵 0.01% Strategy\n\n" + message))
+    if delivered:
         logger.info("Hedge сообщение отправлено")
-    except Exception as e:
-        logger.error(f"Ошибка отправки hedge сообщения: {e}")
+    else:
+        logger.error("Hedge сообщение НЕ доставлено")
 
 class ConfigManager:
     ACTUAL_CONFIG = ObjectId("69bd4e70e9200a1455df4d59")
@@ -41,11 +46,18 @@ class ConfigManager:
         self.database_name = os.getenv("MONGO_DB_NAME_HEDGE_STRATEGY", "hedge_strategy")
         self.collection_name = os.getenv("MONGO_COLLECTION_NAME_HEDGE_STRATEGY", "hedge_strategy_collection")
         self.cached_config = None
+        self._mongo = None
         logger.info(f"ConfigManager initialized for {self.database_name}")
+
+    def _client(self) -> MongoClient:
+        # Один клиент на процесс (раньше новый MongoClient на каждый вызов, без закрытия — утечка)
+        if self._mongo is None:
+            self._mongo = MongoClient(self.mongo_uri, serverSelectionTimeoutMS=5000, socketTimeoutMS=5000)
+        return self._mongo
 
     def load(self):
         try:
-            client = MongoClient(self.mongo_uri)
+            client = self._client()
             db = client[self.database_name]
             collection = db[self.collection_name]
             config_document = collection.find_one({"_id": self.ACTUAL_CONFIG})
@@ -60,7 +72,7 @@ class ConfigManager:
 
     def _update_config_in_db(self):
         try:
-            client = MongoClient(self.mongo_uri)
+            client = self._client()
             db = client[self.database_name]
             collection = db[self.collection_name]
             collection.update_one(

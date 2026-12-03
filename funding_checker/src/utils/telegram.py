@@ -2,6 +2,8 @@ import os
 import asyncio
 import logging
 from telegram import Bot
+from telegram.error import BadRequest
+from typing import Dict
 import re
 
 logger = logging.getLogger(__name__)
@@ -37,3 +39,45 @@ class TelegramManager:
                 logger.info(f"Telegram alert sent to {chat_id}")
             except Exception as e:
                 logger.error(f"Failed to send Telegram alert to {chat_id}: {e}")
+
+    @classmethod
+    async def send_html(cls, token: str, chat_ids: list, text: str, silent: bool = False) -> Dict[str, int]:
+        """Отправляет HTML-сообщение. Возвращает {chat_id: message_id} только для чатов,
+        куда сообщение реально доставлено — по пустому результату видно, что не дошло."""
+        delivered: Dict[str, int] = {}
+        if not token:
+            logger.warning("Telegram token is missing. Alert not sent.")
+            return delivered
+        bot = cls.get_bot(token)
+        for chat_id in chat_ids:
+            chat_id = str(chat_id).strip() if chat_id else ""
+            if not chat_id:
+                continue
+            try:
+                msg = await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML",
+                                             disable_notification=silent)
+                delivered[chat_id] = msg.message_id
+            except Exception as e:
+                logger.error(f"Failed to send Telegram message to {chat_id}: {e}")
+        return delivered
+
+    @classmethod
+    async def edit_html(cls, token: str, chat_id: str, message_id: int, text: str) -> str:
+        """Редактирует сообщение. Возвращает "ok", "gone" (сообщение удалено/недоступно) или "fail"."""
+        if not token:
+            return "fail"
+        try:
+            await cls.get_bot(token).edit_message_text(chat_id=chat_id, message_id=message_id,
+                                                       text=text, parse_mode="HTML")
+            return "ok"
+        except BadRequest as e:
+            err = str(e).lower()
+            if "not modified" in err:
+                return "ok"
+            if "not found" in err or "can't be edited" in err:
+                return "gone"
+            logger.error(f"Failed to edit Telegram message {message_id} in {chat_id}: {e}")
+            return "fail"
+        except Exception as e:
+            logger.error(f"Failed to edit Telegram message {message_id} in {chat_id}: {e}")
+            return "fail"
