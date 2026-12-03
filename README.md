@@ -29,6 +29,7 @@
 |---|---|---|
 | `volume_tracker.py` | Аномальные минутные объёмы, серии зелёных свечей, волатильность, пачки мелких сделок | ✅ работает |
 | `telegram_tracker.py` | User-аккаунты Telegram (Telethon) слушают сообщения от заданных отправителей и пересылают алерт ботом | ✅ работает |
+| `earn_tracker.py` | Большая разница ставок Simple Earn (гибкие продукты) по токену между Binance, Bybit и OKX — алерт в чат Telegram Tracker | ✅ работает |
 | `funding_monitor.py` | Ставка фандинга ниже порога в окне перед расчётом | ⏸ выключен |
 | `hedge_strategy.py` | Риск ликвидации и невыгодность хеджа long/short | ⏸ выключен |
 
@@ -79,7 +80,7 @@ MONGO_DB_NAME_HEDGE_STRATEGY=...      MONGO_COLLECTION_NAME_HEDGE_STRATEGY=...
 
 # Токены ботов и чаты для алертов
 VOLUME_TRACKER_TOKEN=...              VOLUME_TRACKER_CHAT_IDS=-100...,-100...
-TELEGRAM_TRACKER_BOT_TOKEN=...        TELEGRAM_TRACKER_CHAT_IDS=123...,456...
+TELEGRAM_TRACKER_BOT_TOKEN=...        TELEGRAM_TRACKER_CHAT_IDS=123...,456...   # + алерты earn_tracker
 FUNDING_BOT_TOKEN=...
 HEDGE_BOT_TOKEN=...
 TELEGRAM_CHAT_ID=-100...              # общий чат для фандинга и хеджа
@@ -157,6 +158,38 @@ TELEGRAM_CHAT_ID=-100...              # общий чат для фандинг�
 
 Аккаунты добавляются только через `setup_accounts.py` — вручную `session_string` не вписывать.
 Помимо подписки на новые сообщения бот раз в минуту опрашивает диалоги с целями как запасной канал.
+
+### 💰 Earn Tracker
+
+База `earn_tracker` (имя зашито в коде). Токены не настраиваются: раз в 5 минут бот берёт **все** гибкие продукты
+Simple Earn с Binance, Bybit и OKX и сравнивает токены, которые есть хотя бы на двух биржах.
+Сравнивается максимальная ставка продукта, включая ступенчатую (повышенную на первые N токенов — это видно в алерте).
+
+Пороги — необязательный документ в коллекции `config`; без него действуют значения по умолчанию:
+
+```json
+{
+  "_id": "settings",
+  "global_tracking": true,
+  "exchanges": ["Binance", "Bybit", "OKX"],
+  "min_diff_pp": 30,            // лучшая − худшая ставка, п.п.
+  "min_ratio": 3,               // лучшая выше худшей минимум в 3 раза (если худшая > 0)
+  "min_best_apr": 20,           // лучшая ставка не ниже 20% годовых
+  "check_interval_sec": 300,
+  "confirm_checks": 2,          // проходов подряд для подтверждения сигнала и закрытия
+  "rearm_ratio": 0.2,           // закрытие — когда ниже любого порога на 20%
+  "escalation_ratio": 0.3,      // повтор со звуком — когда разница выросла на 30%
+  "outage_alert_checks": 6      // биржа не отвечает 6 проходов подряд — тихое предупреждение
+}
+```
+
+Алерт приходит, когда выполнены все три условия (разница, кратность, минимальная ставка) два прохода подряд.
+По токену — одно сообщение; повтор только при росте разницы на 30%; «✅ разница закрылась» — без звука.
+Все сигналы одного прохода приходят одним сообщением. Открытые сигналы хранятся в коллекции `state`
+и фиксируются только после доставки — рестарт не даёт повторов.
+
+> Ставки Binance берутся из публичного API сайта (официальное требует API-ключ). Если Binance его поменяет,
+> бот напишет в чат, что биржа не отдаёт ставки, и продолжит сравнивать Bybit и OKX.
 
 ### 🟢 Funding Monitor
 
@@ -250,12 +283,12 @@ mainproject/
 └── funding_checker/
     ├── src/
     │   ├── main.py          # точка входа
-    │   ├── volume_tracker.py, telegram_tracker.py, funding_monitor.py,
+    │   ├── volume_tracker.py, telegram_tracker.py, earn_tracker.py, funding_monitor.py,
     │   ├── hedge_strategy.py
     │   ├── setup_accounts.py, test_notification.py
     │   └── utils/
     │       ├── exchanges.py     # ExchangeAPI + адаптеры бирж
-    │       ├── http.py          # общая aiohttp-сессия, fetch_json
+    │       ├── http.py          # общая aiohttp-сессия
     │       ├── telegram.py      # TelegramManager, escape_markdown
     │       └── logger.py
     ├── requirements.txt
