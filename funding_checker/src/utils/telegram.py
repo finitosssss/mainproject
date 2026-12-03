@@ -12,6 +12,11 @@ def escape_markdown(text):
     escape_chars = r'_*[]()~`>#+-=|{}.!'
     return re.sub(r'([{}])'.format(re.escape(escape_chars)), r'\\\1', text)
 
+def _mask(chat_id) -> str:
+    """ID чата в логах — только последние 3 цифры (значения из .env не логируем)."""
+    s = str(chat_id)
+    return f"…{s[-3:]}" if len(s) > 3 else "…"
+
 class TelegramManager:
     """Manages Telegram bots and sending alerts."""
     _bots = {}
@@ -58,7 +63,7 @@ class TelegramManager:
                                              disable_notification=silent)
                 delivered[chat_id] = msg.message_id
             except Exception as e:
-                logger.error(f"Failed to send Telegram message to {chat_id}: {e}")
+                logger.error(f"Failed to send Telegram message to {_mask(chat_id)}: {e}")
         return delivered
 
     @classmethod
@@ -76,8 +81,8 @@ class TelegramManager:
                 return "ok"
             if "not found" in err or "can't be edited" in err:
                 return "gone"
-            logger.error(f"Failed to edit Telegram message {message_id} in {chat_id}: {e}")
+            logger.error(f"Failed to edit Telegram message {message_id} in {_mask(chat_id)}: {e}")
             return "fail"
         except Exception as e:
-            logger.error(f"Failed to edit Telegram message {message_id} in {chat_id}: {e}")
+            logger.error(f"Failed to edit Telegram message {message_id} in {_mask(chat_id)}: {e}")
             return "fail"

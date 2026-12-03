@@ -21,7 +21,8 @@ logger = setup_logger("hedge_strategy")
 # Telegram configuration
 HEDGE_BOT_TOKEN = os.getenv("HEDGE_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-CHAT_IDS = [TELEGRAM_CHAT_ID] if TELEGRAM_CHAT_ID else []
+# Может быть несколько чатов через запятую (раньше вся строка уходила как один ID → «Chat not found»)
+CHAT_IDS = [c.strip() for c in (TELEGRAM_CHAT_ID or "").split(",") if c.strip()]
  
 def _md_to_html(text: str) -> str:
     """Сообщения написаны с *жирным* и `кодом`. Раньше они уходили как MarkdownV2 без экранирования,

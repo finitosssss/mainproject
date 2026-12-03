@@ -38,7 +38,8 @@ logger = setup_logger("funding_monitor")
 
 FUNDING_BOT_TOKEN = os.getenv("FUNDING_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-CHAT_IDS = [TELEGRAM_CHAT_ID] if TELEGRAM_CHAT_ID else []
+# Может быть несколько чатов через запятую (раньше вся строка уходила как один ID → «Chat not found»)
+CHAT_IDS = [c.strip() for c in (TELEGRAM_CHAT_ID or "").split(",") if c.strip()]
 
 MONGO_URI = os.getenv("MONGO_URI")
 DB_NAME = os.getenv("MONGO_DB_NAME_FUNDING_MONITOR", "funding_monitor")
