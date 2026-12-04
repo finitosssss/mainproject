@@ -8,7 +8,7 @@ from earn_tracker import run_earn_tracker
 async def main():
     await asyncio.gather(
         run_volume_tracker(),
-        #run_funding_monitor()
+        run_funding_monitor(),
         run_telegram_tracker(),
         run_earn_tracker()
     )

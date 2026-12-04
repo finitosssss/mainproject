@@ -1,97 +1,164 @@
-"""Funding monitor: алерты, когда ставка фандинга ниже порога перед расчётом.
+"""Funding monitor: алерты, когда ставка фандинга пробивает порог перед расчётом. Управляется командами бота.
 
-Антиспам построен на «инцидентах» (один инцидент = токен, у которого ставка ниже порога):
-  F  подтверждение — порог должен быть пробит N проходов подряд (защита от кривого ответа API);
-  B  открытие и напоминания — со звуком только в окне перед расчётом, не чаще раза на расчёт биржи;
-  D  эскалация — новое сообщение раньше срока, если вырос уровень или ставка ухудшилась на X%;
-  G  живое сообщение — пока инцидент открыт, бот без звука редактирует последнее сообщение
-     (ставки, отсчёт до расчёта), новое сообщение со звуком — только при событиях выше;
-  C  гистерезис — инцидент закрывается, только когда все ставки выше порога с запасом;
-  E  отбой — при закрытии отдельное тихое сообщение «✅ снова выше порога»;
-  I  сводка — если в одном проходе сработало несколько токенов, звук один (сводка),
-     а подробные сообщения по токенам приходят без звука;
-  K  предохранитель — не больше N сообщений/правок в минуту на весь бот;
-  A  состояние инцидентов в MongoDB и фиксируется только после реальной доставки в Telegram,
-     поэтому ни перезапуск, ни сбой отправки не дают ни спама, ни «тишины».
+Порог задаётся со знаком: минус — сигнал, когда фандинг НИЖЕ порога (например −0.1%), плюс — когда ВЫШЕ
+(например +0.1%). Внутри положительный порог «зеркалится» (ставка × −1), поэтому логика инцидентов одна:
+подтверждение N проходами, звук только в окне перед расчётом и не чаще раза на расчёт, эскалация при росте
+уровня или ухудшении, живое сообщение, гистерезис и тихий отбой, сводка при нескольких токенах, лимит
+сообщений в минуту; состояние инцидентов фиксируется в MongoDB только после доставки в Telegram.
+
+Команды бота (только от владельца — личные чаты из TELEGRAM_CHAT_ID): /add, /edit, /delete, /list, /now,
+/settings, /help. Токен добавляется карточкой с настройками по умолчанию; биржи, порог и окно меняются кнопками.
+
+MongoDB (база MONGO_DB_NAME_FUNDING_MONITOR):
+  funding_monitor_collection — документ {_id: "settings"}: выключатель, значения по умолчанию, антиспам;
+  funding_monitor_tokens     — по документу на токен (_id = тикер): биржи, порог, окно, пауза;
+  funding_monitor_state      — открытые инциденты (служебная).
 """
 import os
+import re
 import html
 import time
 import asyncio
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from pymongo import MongoClient
-from bson import ObjectId
 from dotenv import load_dotenv
 
 from utils.logger import setup_logger
-from utils.http import SessionManager
-from utils.exchanges import get_exchange_api
-from utils.telegram import TelegramManager
+from utils.telegram import TelegramManager, _mask
+from utils.funding import PERP_EXCHANGES, Funding, fetch_funding, canon_exchange
+from utils.tg_bot import BotApi, kb, rows, force_reply
 
-load_dotenv()
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../.env'))
 
 logger = setup_logger("funding_monitor")
 
-FUNDING_BOT_TOKEN = os.getenv("FUNDING_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-# Может быть несколько чатов через запятую (раньше вся строка уходила как один ID → «Chat not found»)
-CHAT_IDS = [c.strip() for c in (TELEGRAM_CHAT_ID or "").split(",") if c.strip()]
+FUNDING_BOT_TOKEN = os.getenv("FUNDING_BOT_TOKEN", "")
+# Может быть несколько чатов через запятую; алерты уходят во все
+CHAT_IDS = [c.strip() for c in (os.getenv("TELEGRAM_CHAT_ID") or "").split(",") if c.strip()]
+# Управлять ботом может только владелец: ID личного чата = ID пользователя Telegram
+ALLOWED_USERS = {c for c in CHAT_IDS if not c.startswith("-")}
 
 MONGO_URI = os.getenv("MONGO_URI")
 DB_NAME = os.getenv("MONGO_DB_NAME_FUNDING_MONITOR", "funding_monitor")
 COLLECTION_NAME = os.getenv("MONGO_COLLECTION_NAME_FUNDING_MONITOR", "funding_monitor_collection")
+TOKENS_COLLECTION = "funding_monitor_tokens"
 STATE_COLLECTION_NAME = "funding_monitor_state"   # открытые инциденты (переживают перезапуск)
-CONFIG_ID = ObjectId("69bd53983b00a572d2935eb5")
+SETTINGS_ID = "settings"
 
 CHECK_INTERVAL_SEC = 30
 
-# Настройки антиспама. Любую можно переопределить в конфиге MongoDB в поле "antispam".
+# Настройки антиспама. Любую можно переопределить в документе settings в поле "antispam".
 DEFAULT_ANTISPAM = {
     "confirm_checks": 2,             # F: сколько проходов подряд порог должен быть пробит / восстановлен
-    "rearm_ratio": 0.2,              # C: отбой, когда все ставки выше порога на 20% от |порога|
+    "rearm_ratio": 0.2,              # C: отбой, когда все ставки вернулись за порог на 20% от |порога|
     "escalation_ratio": 0.3,         # D: повтор, если худшая ставка ухудшилась на 30% с прошлого звука
-    "level_multipliers": [1, 3, 10], # уровни 1/2/3 = порог × 1 / × 3 / × 10 (для отрицательного порога)
+    "level_multipliers": [1, 3, 10], # уровни 1/2/3 = порог × 1 / × 3 / × 10
     "edit_interval_sec": 60,         # G: как часто обновлять живое сообщение
     "max_messages_per_minute": 20,   # K: отправки + правки в минуту на весь бот
 }
+DEFAULT_SETTINGS = {"global_tracking": True, "defaults": {"threshold": -0.1, "window_min": 10},
+                    "antispam": dict(DEFAULT_ANTISPAM)}
 
 LEVEL_EMOJI = {1: "🟡", 2: "🟠", 3: "🔴"}
-KIND_TITLE = {
-    "open": "Funding ниже порога",
-    "escalate": "Funding ухудшился",
-    "reminder": "Новый расчёт — funding всё ещё ниже порога",
-}
 SOUND_KINDS = ("open", "escalate", "reminder")
 MAX_ALERTED_SETTLEMENTS = 50
+
+
+def side_word(direction: float) -> str:
+    """direction = 1 — сигнал «ниже порога», −1 — «выше порога»."""
+    return "ниже" if direction > 0 else "выше"
+
+
+def kind_title(kind: str, direction: float) -> str:
+    return {"open": f"Funding {side_word(direction)} порога",
+            "escalate": "Funding ухудшился",
+            "reminder": f"Новый расчёт — funding всё ещё {side_word(direction)} порога"}[kind]
 
 
 # ---------------------------------------------------------------- MongoDB
 
 _mongo_client: Optional[MongoClient] = None
 
+
 def _mongo() -> MongoClient:
-    # Один клиент на процесс (раньше новый MongoClient создавался каждые 30 с и не закрывался)
     global _mongo_client
     if _mongo_client is None:
         _mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000, socketTimeoutMS=5000)
     return _mongo_client
 
-def _load_config_sync() -> Optional[dict]:
-    try:
-        doc = _mongo()[DB_NAME][COLLECTION_NAME].find_one({"_id": CONFIG_ID})
-        if not doc:
-            logger.error("Configuration not found in MongoDB")
-        return doc
-    except Exception as e:
-        logger.error(f"Error loading config: {e}")
-        return None
 
-async def load_config() -> Optional[dict]:
-    return await asyncio.to_thread(_load_config_sync)
+def _num(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_settings(doc: Optional[dict]) -> dict:
+    """Документ settings → настройки с подставленными значениями по умолчанию."""
+    doc = doc or {}
+    defaults = doc.get("defaults") if isinstance(doc.get("defaults"), dict) else {}
+    antispam = doc.get("antispam") if isinstance(doc.get("antispam"), dict) else {}
+    thr = _num(defaults.get("threshold"), -0.1) or -0.1
+    win = defaults.get("window_min", 10)
+    return {
+        "global_tracking": doc.get("global_tracking", True) is not False,
+        "defaults": {"threshold": thr, "window_min": None if win is None else int(_num(win, 10))},
+        "antispam": {**DEFAULT_ANTISPAM, **{k: v for k, v in antispam.items() if k in DEFAULT_ANTISPAM}},
+    }
+
+
+def engine_config(settings: dict, tokens: Dict[str, dict]) -> dict:
+    """Конфиг для FundingMonitor.run_pass из настроек и документов токенов."""
+    out = {}
+    for token, doc in tokens.items():
+        out[token] = {"active": not doc.get("paused", False), "threshold": doc.get("threshold"),
+                      "time-funding_left": doc.get("window_min"), "exchanges": doc.get("exchanges") or []}
+    return {"global_tracking": settings["global_tracking"], "tokens": out, "antispam": settings["antispam"]}
+
+
+class FundingStore:
+    """Настройки и токены funding monitor в MongoDB."""
+
+    def _db(self):
+        return _mongo()[DB_NAME]
+
+    async def load_settings(self) -> dict:
+        doc = await asyncio.to_thread(lambda: self._db()[COLLECTION_NAME].find_one({"_id": SETTINGS_ID}))
+        if doc is None:
+            logger.warning("Funding monitor: документ settings не найден — работаю на значениях по умолчанию")
+        return parse_settings(doc)
+
+    async def update_settings(self, changes: dict):
+        await asyncio.to_thread(lambda: self._db()[COLLECTION_NAME].update_one(
+            {"_id": SETTINGS_ID}, {"$set": changes}, upsert=True))
+
+    async def load_tokens(self) -> Dict[str, dict]:
+        docs = await asyncio.to_thread(lambda: list(self._db()[TOKENS_COLLECTION].find({})))
+        return {str(d.pop("_id")).upper(): d for d in docs}
+
+    async def get_token(self, token: str) -> Optional[dict]:
+        return await asyncio.to_thread(lambda: self._db()[TOKENS_COLLECTION].find_one({"_id": token}))
+
+    async def save_token(self, token: str, exchanges: List[str], threshold: float, window_min: Optional[int],
+                         paused: bool = False):
+        doc = {"exchanges": exchanges, "threshold": threshold, "window_min": window_min, "paused": paused,
+               "updated_at": datetime.now(timezone.utc)}
+        await asyncio.to_thread(lambda: self._db()[TOKENS_COLLECTION].replace_one({"_id": token}, doc, upsert=True))
+
+    async def set_paused(self, token: str, paused: bool) -> bool:
+        res = await asyncio.to_thread(lambda: self._db()[TOKENS_COLLECTION].update_one(
+            {"_id": token}, {"$set": {"paused": paused}}))
+        return res.matched_count > 0
+
+    async def delete_token(self, token: str) -> bool:
+        res = await asyncio.to_thread(lambda: self._db()[TOKENS_COLLECTION].delete_one({"_id": token}))
+        return res.deleted_count > 0
+
 
 class MongoStateStore:
     """Открытые инциденты: один документ на токен, _id = токен."""
@@ -123,20 +190,22 @@ class MongoStateStore:
 
 # ---------------------------------------------------------------- биржи и Telegram
 
-async def get_funding_rate(exchange_name, symbol):
+async def _safe_funding(exchange: str, token: str) -> Optional[Funding]:
     try:
-        api = get_exchange_api(exchange_name)
-        session = await SessionManager.get_session()
-        return await api.fetch_funding_rate(session, symbol)
+        return await fetch_funding(exchange, token)
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
-        logger.error(f"Error fetching funding rate from {exchange_name} for {symbol}: {e}")
-    return None, None
+        logger.error(f"Error fetching funding rate from {exchange} for {token}: {e}")
+        return None
 
-async def fetch_rates(token: str, exchanges: List[str]) -> Dict[str, Tuple[Optional[float], Optional[int]]]:
-    """Ставки по всем биржам токена параллельно: {биржа: (ставка_%, время_расчёта_ms)}."""
+
+async def fetch_rates(token: str, exchanges: List[str]) -> Dict[str, tuple]:
+    """Ставки по всем биржам токена параллельно: {биржа: (ставка_%, время_расчёта_ms, интервал_ч)}."""
     exchanges = list(dict.fromkeys(exchanges))
-    results = await asyncio.gather(*(get_funding_rate(ex, token) for ex in exchanges))
-    return dict(zip(exchanges, results))
+    results = await asyncio.gather(*(_safe_funding(ex, token) for ex in exchanges))
+    return {ex: (f.rate, f.next_time, f.interval_h) if f else (None, None) for ex, f in zip(exchanges, results)}
+
 
 class TelegramNotifier:
     def __init__(self, token: Optional[str], chat_ids: List[str]):
@@ -150,7 +219,7 @@ class TelegramNotifier:
         return await TelegramManager.edit_html(self.token, chat_id, message_id, text)
 
 
-# ---------------------------------------------------------------- логика
+# ---------------------------------------------------------------- логика инцидентов
 
 @dataclass
 class Reading:
@@ -159,6 +228,7 @@ class Reading:
     next_ms: Optional[int]          # время ближайшего расчёта
     minutes_left: Optional[float]
     interval_h: Optional[float]     # период фандинга биржи, если известен
+
 
 @dataclass
 class Event:
@@ -169,32 +239,42 @@ class Event:
     level: int = 0
     worst: Optional[Reading] = None
     trigger: Optional[Reading] = None   # биржа, чей расчёт в окне вызвал звук
-    rearm: Optional[float] = None
+    rearm: Optional[float] = None       # граница отбоя (в исходных единицах)
+    direction: float = 1.0              # 1 — сигнал «ниже порога», −1 — «выше порога»
+
+    def sev(self, r: Reading) -> float:
+        """Ставка в «зеркальных» единицах: чем меньше, тем хуже (для обоих направлений)."""
+        return r.rate * self.direction
 
 
-def level_bounds(threshold: float, token_cfg: dict, settings: dict) -> List[float]:
-    """Границы уровней 1..3 (ставка ниже границы — уровень достигнут). Можно задать в конфиге токена: "levels"."""
-    custom = token_cfg.get("levels")
-    if isinstance(custom, list) and custom and all(isinstance(x, (int, float)) for x in custom):
-        return sorted((float(x) for x in custom), reverse=True)[:3]
-    if threshold < 0:
-        return [threshold * m for m in settings["level_multipliers"]][:3]
-    # Неотрицательный порог: множители не работают, ступени фиксированные
-    return [threshold, threshold - 0.2, threshold - 1.0]
+def level_bounds(mirrored_threshold: float, settings: dict) -> List[float]:
+    """Границы уровней 1..3 в зеркальных единицах (порог отрицательный)."""
+    return [mirrored_threshold * m for m in settings["level_multipliers"]][:3]
 
-def level_of(rate: float, bounds: List[float]) -> int:
-    return sum(1 for b in bounds if rate < b)
 
-def rearm_level(threshold: float, settings: dict) -> float:
-    return threshold + max(abs(threshold) * settings["rearm_ratio"], 0.001)
+def level_of(mirrored_rate: float, bounds: List[float]) -> int:
+    return sum(1 for b in bounds if mirrored_rate < b)
+
+
+def rearm_level(mirrored_threshold: float, settings: dict) -> float:
+    return mirrored_threshold + max(abs(mirrored_threshold) * settings["rearm_ratio"], 0.001)
+
 
 def settlement_key(r: Reading) -> str:
     return f"{r.exchange}:{r.next_ms}"
 
 
+def fmt_left(minutes: Optional[float]) -> str:
+    if minutes is None:
+        return "время расчёта неизвестно"
+    if minutes < 0:
+        return "расчёт прошёл"
+    h, m = divmod(int(minutes), 60)
+    return f"{h} ч {m} мин" if h else f"{m} мин"
+
+
 class FundingMonitor:
-    def __init__(self,
-                 fetch: Callable[[str, List[str]], Awaitable[Dict[str, Tuple[Optional[float], Optional[int]]]]],
+    def __init__(self, fetch: Callable[[str, List[str]], Awaitable[Dict[str, tuple]]],
                  notifier, store, clock: Callable[[], float] = time.time):
         self.fetch = fetch
         self.notifier = notifier
@@ -245,7 +325,11 @@ class FundingMonitor:
         await self._deliver(events, settings)
 
     async def _evaluate(self, token: str, cfg: dict, settings: dict) -> Optional[Event]:
-        threshold = float(cfg.get("threshold", -0.0001))
+        threshold = float(cfg.get("threshold", -0.1))
+        if threshold == 0:
+            raise ValueError("порог не может быть 0")
+        direction = 1.0 if threshold < 0 else -1.0
+        mthr = threshold * direction                 # зеркальный порог — всегда отрицательный
         window = cfg.get("time-funding_left")      # минут до расчёта; None — без окна
         now = self.clock()
 
@@ -254,22 +338,28 @@ class FundingMonitor:
             logger.warning(f"{token}: поле exchanges должно быть списком — токен пропущен")
             return None
         rows: List[Reading] = []
-        for ex, (rate, next_ms) in (await self.fetch(token, exchanges)).items():
+        for ex, vals in (await self.fetch(token, exchanges)).items():
+            rate, next_ms = vals[0], vals[1]
             if rate is None:
                 continue
             key = (token, ex)
-            if next_ms:
+            interval = vals[2] if len(vals) > 2 and vals[2] else None
+            if interval is None and next_ms:
+                # интервал не пришёл с биржи — вычисляем по смене времени расчёта
                 prev = self.last_next.get(key)
                 if prev and next_ms > prev:
                     hours = (next_ms - prev) / 3_600_000
                     if 0.5 <= hours <= 24:
                         self.intervals[key] = round(hours)
                 self.last_next[key] = next_ms
-            interval = self.intervals.get(key) or (1.0 if ex.lower() == "hyperliquid" else None)
+                interval = self.intervals.get(key) or (1.0 if ex.lower() == "hyperliquid" else None)
             minutes_left = (next_ms / 1000 - now) / 60 if next_ms else None
             rows.append(Reading(ex, float(rate), next_ms, minutes_left, interval))
         if not rows:
             return None     # нет данных ни с одной биржи — состояние не трогаем
+
+        def sev(r: Reading) -> float:
+            return r.rate * direction
 
         def in_window(r: Reading) -> bool:
             if window is None:
@@ -281,17 +371,18 @@ class FundingMonitor:
         confirmed = []
         for r in rows:
             k = (token, r.exchange)
-            self.breach_streak[k] = self.breach_streak.get(k, 0) + 1 if r.rate < threshold else 0
+            self.breach_streak[k] = self.breach_streak.get(k, 0) + 1 if sev(r) < mthr else 0
             if self.breach_streak[k] >= settings["confirm_checks"]:
                 confirmed.append(r)
 
-        bounds = level_bounds(threshold, cfg, settings)
-        worst = min(confirmed, key=lambda r: r.rate) if confirmed else None
-        level = level_of(worst.rate, bounds) if worst else 0
+        bounds = level_bounds(mthr, settings)
+        worst = min(confirmed, key=sev) if confirmed else None
+        level = level_of(sev(worst), bounds) if worst else 0
         in_win = [r for r in confirmed if in_window(r)]
-        trigger = min(in_win, key=lambda r: r.rate) if in_win else None
+        trigger = min(in_win, key=sev) if in_win else None
+        mrearm = rearm_level(mthr, settings)
         base = dict(token=token, rows=rows, threshold=threshold, level=level, worst=worst, trigger=trigger,
-                    rearm=rearm_level(threshold, settings))
+                    rearm=mrearm * direction, direction=direction)
 
         inc = self.incidents.get(token)
         if inc is None:
@@ -301,7 +392,7 @@ class FundingMonitor:
             return Event(kind="open", **base) if trigger else None
 
         # C: закрытие с гистерезисом
-        if all(r.rate >= base["rearm"] for r in rows):
+        if all(sev(r) >= mrearm for r in rows):
             self.recover_streak[token] = self.recover_streak.get(token, 0) + 1
         else:
             self.recover_streak[token] = 0
@@ -310,9 +401,9 @@ class FundingMonitor:
 
         if worst:
             # D: эскалация — в любой момент, не только в окне
-            last = float(inc.get("last_sound_worst", 0.0))
+            last = float(inc.get("last_sound_worst", 0.0)) * direction
             worse_by = max(abs(last) * settings["escalation_ratio"], 0.01)
-            if level > int(inc.get("level", 0)) or worst.rate <= last - worse_by:
+            if level > int(inc.get("level", 0)) or sev(worst) <= last - worse_by:
                 return Event(kind="escalate", **base)
             # B: напоминание — один раз на каждый новый расчёт биржи, попавший в окно
             if trigger and settlement_key(trigger) not in inc.get("alerted_settlements", []):
@@ -322,17 +413,12 @@ class FundingMonitor:
     # ---- тексты
     @staticmethod
     def _fmt_left(minutes: Optional[float]) -> str:
-        if minutes is None:
-            return "время расчёта неизвестно"
-        if minutes < 0:
-            return "расчёт прошёл"
-        h, m = divmod(int(minutes), 60)
-        return f"{h} ч {m} мин" if h else f"{m} мин"
+        return fmt_left(minutes)
 
     def _rows_block(self, ev: Event) -> str:
         lines = ["Ставки (за расчёт · до расчёта):"]
-        for r in sorted(ev.rows, key=lambda r: r.rate):
-            mark = "🔻" if r.rate < ev.threshold else "🔹"
+        for r in sorted(ev.rows, key=ev.sev):
+            mark = "🔻" if ev.sev(r) < ev.threshold * ev.direction else "🔹"
             line = f"{mark} {html.escape(r.exchange)}: <code>{r.rate:+.4f}%</code> · {self._fmt_left(r.minutes_left)}"
             if r.interval_h and r.interval_h != 8:
                 line += f" · ≈<code>{r.rate * 8 / r.interval_h:+.4f}%</code>/8ч (расчёт раз в {r.interval_h:g} ч)"
@@ -344,13 +430,13 @@ class FundingMonitor:
 
     def render_live(self, ev: Event, title_kind: str) -> str:
         level = max(ev.level, 1)
-        worst = ev.worst or (min(ev.rows, key=lambda r: r.rate) if ev.rows else None)
-        parts = [f"{LEVEL_EMOJI[level]} <b>{KIND_TITLE[title_kind]}: {html.escape(ev.token)}</b>"]
+        worst = ev.worst or (min(ev.rows, key=ev.sev) if ev.rows else None)
+        parts = [f"{LEVEL_EMOJI[level]} <b>{kind_title(title_kind, ev.direction)}: {html.escape(ev.token)}</b>"]
         if ev.level:
             parts.append(f"Порог: <code>{ev.threshold:+.4f}%</code> · уровень {level}/3")
         else:
             parts.append(f"Порог: <code>{ev.threshold:+.4f}%</code> · ставки у порога, "
-                         f"отбой при всех выше <code>{ev.rearm:+.4f}%</code>")
+                         f"отбой при всех {'выше' if ev.direction > 0 else 'ниже'} <code>{ev.rearm:+.4f}%</code>")
         if worst:
             parts.append(f"Худшая: <b>{html.escape(worst.exchange)}</b> <code>{worst.rate:+.4f}%</code>")
         parts += ["", self._rows_block(ev), "", f"<i>Обновлено {self._stamp()} · сообщение обновляется</i>"]
@@ -418,10 +504,10 @@ class FundingMonitor:
 
         if digest and delivered_sound and self._budget_ok(settings):
             lines = [f"🚨 <b>Funding: сработало токенов — {len(delivered_sound)}</b>"]
-            for ev in sorted(delivered_sound, key=lambda e: (e.worst or e.trigger).rate):
+            for ev in sorted(delivered_sound, key=lambda e: e.sev(e.worst or e.trigger)):
                 w = ev.worst or ev.trigger
                 lines.append(f"{LEVEL_EMOJI[max(ev.level, 1)]} {html.escape(ev.token)}: <code>{w.rate:+.4f}%</code> "
-                             f"на {html.escape(w.exchange)} — {KIND_TITLE[ev.kind].lower()}")
+                             f"на {html.escape(w.exchange)} — {kind_title(ev.kind, ev.direction).lower()}")
             lines.append("\nПодробности — в сообщениях выше.")
             self._spend()
             await self.notifier.send("\n".join(lines), silent=False)
@@ -439,14 +525,15 @@ class FundingMonitor:
         if not inc:
             return
         if ev.kind == "recover":
-            reason = f"все ставки выше <code>{ev.rearm:+.4f}%</code>"
+            side = "выше" if ev.direction > 0 else "ниже"
+            reason = f"все ставки {side} <code>{ev.rearm:+.4f}%</code>"
             if not self._budget_ok(settings):
                 return
             duration_min = int((self.clock() - float(inc.get("opened_at", self.clock()))) / 60)
             self._spend()
             ids = await self.notifier.send(
-                f"✅ <b>{html.escape(ev.token)}: funding снова выше порога</b>\n"
-                f"Все ставки выше <code>{ev.rearm:+.4f}%</code>. Инцидент длился {self._fmt_left(duration_min)}.",
+                f"✅ <b>{html.escape(ev.token)}: funding снова в норме</b>\n"
+                f"Все ставки {side} <code>{ev.rearm:+.4f}%</code>. Инцидент длился {self._fmt_left(duration_min)}.",
                 silent=True)
             if not ids:
                 return      # A: отбой не доставлен — инцидент остаётся открытым, повторим
@@ -477,26 +564,454 @@ class FundingMonitor:
                 await self.store.save(inc)
 
 
-async def check_funding_rates():
-    logger.info("Starting funding rates monitoring")
-    monitor = FundingMonitor(fetch_rates, TelegramNotifier(FUNDING_BOT_TOKEN, CHAT_IDS), MongoStateStore())
-    await monitor.load_state()
+# ---------------------------------------------------------------- бот: команды и кнопки
+
+def fmt_thr(thr: float) -> str:
+    return f"{thr:+g}%"
+
+
+def fmt_window(win: Optional[int]) -> str:
+    if win is None:
+        return "в любой момент"
+    return f"за {win // 60} ч до расчёта" if win >= 60 and win % 60 == 0 else f"за {win} мин до расчёта"
+
+
+THRESHOLD_CHOICES = [-1, -0.5, -0.3, -0.1, -0.05, -0.03, 0.03, 0.05, 0.1, 0.3, 0.5, 1]
+WINDOW_CHOICES = [5, 10, 15, 30, 60, None]
+CONFIRM_CHOICES = [1, 2, 3, 5]
+TOKEN_RE = re.compile(r"[A-Z0-9]{1,20}")
+AWAIT_SEC = 600
+FUNDING_CACHE_SEC = 60
+CANCEL = ("✖ Отмена", "x")
+STALE = "Кнопка устарела — начните заново: /add ТОКЕН"
+
+CMD_ALIASES = {
+    "add": "add", "добавить": "add", "добавь": "add",
+    "edit": "edit", "изменить": "edit", "измени": "edit",
+    "delete": "delete", "del": "delete", "remove": "delete", "rm": "delete", "удалить": "delete", "удали": "delete",
+    "list": "list", "список": "list",
+    "now": "now", "сейчас": "now",
+    "settings": "settings", "настройки": "settings",
+    "help": "help", "start": "help", "помощь": "help",
+}
+BOT_COMMANDS = [
+    {"command": "add", "description": "Следить за токеном: /add ТОКЕН"},
+    {"command": "edit", "description": "Изменить биржи, порог или окно"},
+    {"command": "delete", "description": "Перестать следить за токеном"},
+    {"command": "list", "description": "Токены, текущий фандинг, пауза"},
+    {"command": "now", "description": "Фандинг сейчас на всех биржах: /now ТОКЕН"},
+    {"command": "settings", "description": "Общие настройки бота"},
+    {"command": "help", "description": "Справка"},
+]
+USAGE = (
+    "<b>Команды</b>\n"
+    "/add ТОКЕН — следить за фандингом: карточка с настройками по умолчанию, меняются кнопками\n"
+    "/edit — изменить биржи, порог или окно\n"
+    "/delete — перестать следить\n"
+    "/list — токены, текущий фандинг, ⏸ пауза\n"
+    "/now ТОКЕН — фандинг прямо сейчас на всех биржах\n"
+    "/settings — общие настройки\n\n"
+    "Порог со знаком: <code>-0.1%</code> — сигнал, когда фандинг ниже; <code>+0.1%</code> — когда выше."
+)
+
+Screen = Tuple[str, Optional[dict]]
+
+
+def mask_of(exchanges: List[str]) -> int:
+    return sum(1 << i for i, ex in enumerate(PERP_EXCHANGES) if ex in exchanges)
+
+
+def exchanges_of(mask: int) -> List[str]:
+    return [ex for i, ex in enumerate(PERP_EXCHANGES) if mask >> i & 1]
+
+
+@dataclass
+class Draft:
+    """Черновик настроек токена — целиком лежит в callback_data кнопок, поэтому переживает перезапуск."""
+    token: str
+    mask: int
+    threshold: float
+    window: Optional[int]
+
+    def pack(self) -> str:
+        return f"{self.token}|{self.mask:02x}|{self.threshold:g}|{'n' if self.window is None else self.window}"
+
+    @classmethod
+    def unpack(cls, parts: List[str]) -> Optional["Draft"]:
+        try:
+            token, mask, thr, win = parts[:4]
+            if not TOKEN_RE.fullmatch(token):
+                return None
+            thr_f = float(thr)
+            if thr_f == 0 or abs(thr_f) > 10:
+                return None
+            return cls(token, int(mask, 16), thr_f, None if win == "n" else int(win))
+        except (ValueError, IndexError):
+            return None
+
+
+def parse_threshold(text: str) -> Optional[float]:
+    try:
+        value = float(text.strip().replace(",", ".").rstrip("%").replace("−", "-"))
+    except ValueError:
+        return None
+    return value if value != 0 and abs(value) <= 10 else None
+
+
+class FundingBot:
+    def __init__(self, api, store: FundingStore, funding_fetch: Callable[[str, str], Awaitable[Optional[Funding]]],
+                 allowed_users: Set[str], clock: Callable[[], float] = time.time):
+        self.api = api
+        self.store = store
+        self.funding_fetch = funding_fetch
+        self.allowed_users = {str(u) for u in allowed_users}
+        self.clock = clock
+        self.awaiting: Dict[str, tuple] = {}       # чат → (("token",) | ("threshold", Draft), время)
+        self._fcache: Dict[str, Tuple[float, Dict[str, Optional[Funding]]]] = {}
+
+    # --- данные
+    async def fundings(self, token: str) -> Dict[str, Optional[Funding]]:
+        cached = self._fcache.get(token)
+        if cached and self.clock() - cached[0] < FUNDING_CACHE_SEC:
+            return cached[1]
+
+        async def one(ex):
+            try:
+                return await self.funding_fetch(ex, token)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return None
+        res = dict(zip(PERP_EXCHANGES, await asyncio.gather(*(one(ex) for ex in PERP_EXCHANGES))))
+        self._fcache[token] = (self.clock(), res)
+        return res
+
+    def _left(self, f: Funding) -> str:
+        """«через 23 мин» / «расчёт прошёл» / «время расчёта неизвестно»."""
+        minutes = (f.next_time / 1000 - self.clock()) / 60 if f.next_time else None
+        return f"через {fmt_left(minutes)}" if minutes is not None and minutes >= 0 else fmt_left(minutes)
+
+    # --- экраны
+    async def card(self, d: Draft, title: Optional[str] = None) -> Screen:
+        fs = await self.fundings(d.token)
+        available = mask_of([ex for ex, f in fs.items() if f])
+        t = html.escape(d.token)
+        if not available:
+            return f"USDT-перпа {t} нет ни на одной бирже ({', '.join(PERP_EXCHANGES)})", None
+        selected = exchanges_of(d.mask & available)
+        lines = [title or f"➕ <b>{t}</b> — проверьте и сохраните", ""]
+        lines.append(f"🏦 Биржи ({len(selected)} из {bin(available).count('1')}): "
+                     + (", ".join(selected) if selected else "<b>не выбраны</b>"))
+        lines.append(f"📉 Порог: <b>{fmt_thr(d.threshold)}</b> за расчёт → сигнал, когда фандинг "
+                     f"<b>{'ниже' if d.threshold < 0 else 'выше'}</b>")
+        lines.append(f"⏱ Когда: {fmt_window(d.window)}")
+        if selected:
+            lines += ["", "Сейчас:"]
+            for ex in selected:
+                f = fs[ex]
+                lines.append(f"   {ex}: <code>{f.rate:+.4f}%</code> / {f.interval_h:g}ч · {self._left(f)}")
+        p = d.pack()
+        buttons = [[("🏦 Биржи", f"be|{p}"), ("📉 Порог", f"th|{p}"), ("⏱ Окно", f"wn|{p}")]]
+        buttons.append([("✅ Сохранить", f"sv|{p}"), CANCEL] if selected else [CANCEL])
+        return "\n".join(lines), kb(buttons)
+
+    async def screen_exchanges(self, d: Draft) -> Screen:
+        fs = await self.fundings(d.token)
+        avail = [ex for ex in PERP_EXCHANGES if fs.get(ex)]
+        buttons = []
+        for ex in avail:
+            i = PERP_EXCHANGES.index(ex)
+            on = d.mask >> i & 1
+            toggled = Draft(d.token, d.mask ^ (1 << i), d.threshold, d.window)
+            buttons.append((f"{'✅' if on else '▫️'} {ex} {fs[ex].rate:+.4f}%", f"be|{toggled.pack()}"))
+        all_d = Draft(d.token, mask_of(avail), d.threshold, d.window)
+        text = (f"🏦 <b>{html.escape(d.token)}</b> — на каких биржах следить?\n"
+                f"<i>Нажмите на биржу, чтобы включить или выключить. Рядом — фандинг за расчёт сейчас.</i>")
+        return text, kb(rows(buttons, 2) + [[("Все", f"be|{all_d.pack()}"), ("Готово ✓", f"k|{d.pack()}")]])
+
+    def screen_threshold(self, d: Draft) -> Screen:
+        buttons = [(fmt_thr(v), f"k|{Draft(d.token, d.mask, v, d.window).pack()}") for v in THRESHOLD_CHOICES]
+        text = (f"📉 <b>{html.escape(d.token)}</b> — порог за один расчёт (сейчас {fmt_thr(d.threshold)})\n"
+                f"<i>Минус — сигнал, когда фандинг ниже порога; плюс — когда выше.</i>")
+        return text, kb(rows(buttons, 3) + [[("✏️ Своё значение", f"tc|{d.pack()}")], [("← Назад", f"k|{d.pack()}")]])
+
+    def screen_window(self, d: Draft) -> Screen:
+        buttons = [(fmt_window(w).replace(" до расчёта", ""), f"k|{Draft(d.token, d.mask, d.threshold, w).pack()}")
+                   for w in WINDOW_CHOICES]
+        text = (f"⏱ <b>{html.escape(d.token)}</b> — когда присылать сигнал? (сейчас: {fmt_window(d.window)})\n"
+                f"<i>Пробой порога сообщается только в это время перед расчётом биржи.</i>")
+        return text, kb(rows(buttons, 3) + [[("← Назад", f"k|{d.pack()}")]])
+
+    async def new_draft(self, token: str) -> Screen:
+        existing = await self.store.get_token(token)
+        if existing:
+            return await self.edit_draft(token, existing)
+        settings = await self.store.load_settings()
+        fs = await self.fundings(token)
+        d = Draft(token, mask_of([ex for ex, f in fs.items() if f]),
+                  settings["defaults"]["threshold"], settings["defaults"]["window_min"])
+        return await self.card(d)
+
+    async def edit_draft(self, token: str, doc: Optional[dict] = None) -> Screen:
+        doc = doc or await self.store.get_token(token)
+        if not doc:
+            return f"{html.escape(token)} нет в списке. Добавьте: <code>/add {html.escape(token)}</code>", None
+        d = Draft(token, mask_of([canon_exchange(e) for e in doc.get("exchanges", [])]),
+                  float(doc.get("threshold") or -0.1), doc.get("window_min"))
+        return await self.card(d, f"✏️ <b>{html.escape(token)}</b> — изменение настроек")
+
+    async def save(self, d: Draft) -> Screen:
+        fs = await self.fundings(d.token)
+        exchanges = [ex for ex in exchanges_of(d.mask) if fs.get(ex)]
+        if not exchanges:
+            return await self.card(d)
+        existing = await self.store.get_token(d.token)
+        paused = bool(existing and existing.get("paused"))
+        await self.store.save_token(d.token, exchanges, d.threshold, d.window, paused=paused)
+        note = "\n⏸ Токен на паузе — включите в /list" if paused else ""
+        return (f"✅ <b>{html.escape(d.token)}</b> сохранён: {', '.join(exchanges)} · порог {fmt_thr(d.threshold)} · "
+                f"{fmt_window(d.window)}{note}"), None
+
+    async def pick(self, kind: str, title: str) -> Screen:
+        tokens = sorted(await self.store.load_tokens())
+        if not tokens:
+            return "Токенов нет. Добавьте: <code>/add ТОКЕН</code>", None
+        return title, kb(rows([(t, f"{kind}|{t}") for t in tokens], 3) + [[CANCEL]])
+
+    async def screen_list(self) -> Screen:
+        tokens = await self.store.load_tokens()
+        settings = await self.store.load_settings()
+        if not tokens:
+            return "Токенов нет. Добавьте: <code>/add ТОКЕН</code>", None
+        blocks, buttons = [], []
+        names = sorted(tokens)
+        all_fs = await asyncio.gather(*(self.fundings(t) for t in names))
+        for t, fs in zip(names, all_fs):
+            doc = tokens[t]
+            thr = float(doc.get("threshold") or -0.1)
+            head = f"<b>{html.escape(t)}</b>" + (" ⏸ на паузе" if doc.get("paused") else "")
+            params = f"   {fmt_thr(thr)} ({'ниже' if thr < 0 else 'выше'}) · {fmt_window(doc.get('window_min'))}"
+            rates = " · ".join(f"{ex} {fs[ex].rate:+.4f}%" if fs.get(ex) else f"{ex} —" for ex in doc.get("exchanges", []))
+            blocks.append(f"{head}\n{params}\n   {rates}")
+            buttons.append([(f"✏️ {t}", f"ed|{t}"), (f"{'▶️' if doc.get('paused') else '⏸'} {t}", f"ps|{t}"),
+                            (f"🗑 {t}", f"dl|{t}")])
+        head = "📋 <b>Токены</b>" + ("" if settings["global_tracking"] else "\n⛔️ Бот выключен в /settings")
+        return head + "\n\n" + "\n\n".join(blocks), kb(buttons)
+
+    async def screen_now(self, token: str) -> Screen:
+        fs = await self.fundings(token)
+        found = sorted((f for f in fs.values() if f), key=lambda f: f.rate)
+        t = html.escape(token)
+        if not found:
+            return f"USDT-перпа {t} нет ни на одной бирже", None
+        lines = [f"📊 <b>{t}</b> — фандинг сейчас (за расчёт · в годовых · до расчёта)", ""]
+        for f in found:
+            lines.append(f"{f.exchange}: <code>{f.rate:+.4f}%</code> / {f.interval_h:g}ч ({f.apr:+.1f}% год.) · "
+                         f"{self._left(f)}")
+        missing = [ex for ex in PERP_EXCHANGES if not fs.get(ex)]
+        if missing:
+            lines += ["", f"<i>Нет перпа: {', '.join(missing)}</i>"]
+        return "\n".join(lines), kb([[(f"➕ Следить за {token}", f"ad|{token}")]])
+
+    async def screen_settings(self) -> Screen:
+        s = await self.store.load_settings()
+        a = s["antispam"]
+        text = (f"⚙️ <b>Настройки funding monitor</b>\n\n"
+                f"Бот: {'✅ включён' if s['global_tracking'] else '⛔️ выключен'}\n"
+                f"Порог по умолчанию: {fmt_thr(s['defaults']['threshold'])}\n"
+                f"Окно по умолчанию: {fmt_window(s['defaults']['window_min'])}\n"
+                f"Подтверждение пробоя: {a['confirm_checks']} проверки подряд (проверка раз в {CHECK_INTERVAL_SEC} с)\n\n"
+                f"<i>Значения по умолчанию подставляются в карточку /add.</i>")
+        buttons = [[("⛔️ Выключить бота" if s["global_tracking"] else "✅ Включить бота", "Sg")],
+                   [("📉 Порог по умолчанию", "Sth"), ("⏱ Окно по умолчанию", "Swn")],
+                   [("🔁 Подтверждение", "Scc")]]
+        return text, kb(buttons)
+
+    async def screen_delete(self, token: str) -> Screen:
+        t = html.escape(token)
+        if not await self.store.get_token(token):
+            return f"{t} нет в списке", None
+        return f"🗑 Перестать следить за <b>{t}</b>?", kb([[("🗑 Да, убрать", f"DL|{token}"), CANCEL]])
+
+    # --- команды
+    async def handle_command(self, text: str, chat_id: str) -> List[Screen]:
+        parts = text.strip().split()
+        if not parts:
+            return []
+        cmd = CMD_ALIASES.get(parts[0].lstrip("/").split("@")[0].lower())
+        args = parts[1:]
+        waiting = self.awaiting.pop(chat_id, None)
+        if cmd is None and waiting and self.clock() - waiting[1] < AWAIT_SEC:
+            what = waiting[0]
+            if what[0] == "token" and len(parts) == 1 and TOKEN_RE.fullmatch(parts[0].upper().lstrip("$")):
+                return [await self.new_draft(parts[0].upper().lstrip("$"))]
+            if what[0] == "threshold":
+                value = parse_threshold(text)
+                d = what[1]
+                if value is None:
+                    self.awaiting[chat_id] = (what, self.clock())
+                    return [("Не понял число. Пример: <code>-0.2</code> или <code>0.15</code> (не 0, до ±10)",
+                             force_reply("-0.2"))]
+                return [await self.card(Draft(d.token, d.mask, value, d.window))]
+        token = args[0].upper().lstrip("$") if args else ""
+        if token and not TOKEN_RE.fullmatch(token):
+            return [("Некорректный тикер — только латиница и цифры, например <code>BTC</code>", None)]
+        if cmd == "add":
+            if token:
+                return [await self.new_draft(token)]
+            self.awaiting[chat_id] = (("token",), self.clock())
+            return [("➕ За каким токеном следить? Напишите тикер, например <code>BTC</code>",
+                     force_reply("Тикер, например BTC"))]
+        if cmd == "edit":
+            return [await self.edit_draft(token) if token else await self.pick("ed", "✏️ Какой токен изменить?")]
+        if cmd == "delete":
+            return [await self.screen_delete(token) if token else await self.pick("dl", "🗑 Какой токен убрать?")]
+        if cmd == "list":
+            return [await self.screen_list()]
+        if cmd == "now":
+            if not token:
+                return [("Укажите тикер: <code>/now ТОКЕН</code>", None)]
+            return [await self.screen_now(token)]
+        if cmd == "settings":
+            return [await self.screen_settings()]
+        return [(USAGE, None)]
+
+    # --- кнопки
+    async def handle_callback(self, data: str, chat_id: str) -> Optional[Screen]:
+        """None — ответ уже отправлен отдельным сообщением (запрос своего значения порога)."""
+        parts = data.split("|")
+        kind, args = parts[0], parts[1:]
+        if kind == "x":
+            return "Отменено", None
+        if kind in ("k", "be", "th", "wn", "sv", "tc"):
+            d = Draft.unpack(args)
+            if not d:
+                return STALE, None
+            if kind == "k":
+                existing = await self.store.get_token(d.token)
+                return await self.card(d, f"✏️ <b>{html.escape(d.token)}</b> — изменение настроек" if existing else None)
+            if kind == "be":
+                return await self.screen_exchanges(d)
+            if kind == "th":
+                return self.screen_threshold(d)
+            if kind == "wn":
+                return self.screen_window(d)
+            if kind == "sv":
+                return await self.save(d)
+            self.awaiting[chat_id] = (("threshold", d), self.clock())
+            await self.api.reply(chat_id, f"✏️ Порог для <b>{html.escape(d.token)}</b> в % за расчёт.\n"
+                                          f"Минус — сигнал ниже порога, плюс — выше. Пример: <code>-0.2</code>",
+                                 force_reply("-0.2"))
+            return None
+        token = args[0] if args else ""
+        if kind in ("ed", "dl", "DL", "ps", "ad"):
+            if not TOKEN_RE.fullmatch(token):
+                return STALE, None
+            if kind == "ed":
+                return await self.edit_draft(token)
+            if kind == "dl":
+                return await self.screen_delete(token)
+            if kind == "ad":
+                return await self.new_draft(token)
+            if kind == "DL":
+                deleted = await self.store.delete_token(token)
+                return (f"🗑 {html.escape(token)} больше не отслеживается" if deleted
+                        else f"{html.escape(token)} нет в списке"), None
+            doc = await self.store.get_token(token)
+            if doc:
+                await self.store.set_paused(token, not doc.get("paused"))
+            return await self.screen_list()
+        if kind == "S":
+            return await self.screen_settings()
+        if kind == "Sg":
+            s = await self.store.load_settings()
+            await self.store.update_settings({"global_tracking": not s["global_tracking"]})
+            return await self.screen_settings()
+        if kind == "Sth":
+            buttons = [(fmt_thr(v), f"Sv|thr|{v:g}") for v in THRESHOLD_CHOICES]
+            return "📉 Порог по умолчанию для новых токенов:", kb(rows(buttons, 3) + [[("← Назад", "S")]])
+        if kind == "Swn":
+            buttons = [(fmt_window(w).replace(" до расчёта", ""), f"Sv|win|{'n' if w is None else w}")
+                       for w in WINDOW_CHOICES]
+            return "⏱ Окно по умолчанию для новых токенов:", kb(rows(buttons, 3) + [[("← Назад", "S")]])
+        if kind == "Scc":
+            buttons = [(str(n), f"Sv|cc|{n}") for n in CONFIRM_CHOICES]
+            return (f"🔁 Сколько проверок подряд (раз в {CHECK_INTERVAL_SEC} с) порог должен быть пробит, "
+                    f"чтобы прислать сигнал:"), kb([buttons, [("← Назад", "S")]])
+        if kind == "Sv" and len(args) == 2:
+            what, value = args
+            try:
+                if what == "thr" and float(value) in THRESHOLD_CHOICES:
+                    await self.store.update_settings({"defaults.threshold": float(value)})
+                elif what == "win" and (value == "n" or int(value) in WINDOW_CHOICES):
+                    await self.store.update_settings({"defaults.window_min": None if value == "n" else int(value)})
+                elif what == "cc" and int(value) in CONFIRM_CHOICES:
+                    await self.store.update_settings({"antispam.confirm_checks": int(value)})
+                else:
+                    return STALE, None
+            except ValueError:
+                return STALE, None
+            return await self.screen_settings()
+        return STALE, None
+
+    async def process_update(self, update: dict, started_at: float):
+        cb = update.get("callback_query")
+        msg = (cb or {}).get("message") or update.get("message") or {}
+        sender = str(((cb or update.get("message") or {}).get("from") or {}).get("id", ""))
+        chat_id = str((msg.get("chat") or {}).get("id", ""))
+        if sender not in self.allowed_users:
+            logger.warning(f"Funding monitor: запрос от чужого пользователя {_mask(sender)} — игнорирую")
+            if cb:
+                await self.api.answer(cb["id"], "Нет доступа")
+            return
+        if cb:
+            await self.api.answer(cb["id"])
+            try:
+                screen = await self.handle_callback(cb.get("data") or "", chat_id)
+            except Exception as e:
+                logger.exception(f"Funding monitor: ошибка кнопки: {e}")
+                screen = ("⚠️ Ошибка, попробуйте ещё раз", None)
+            if screen:
+                await self.api.edit(chat_id, msg.get("message_id"), *screen)
+            return
+        text = msg.get("text") or ""
+        if not text or msg.get("date", 0) < started_at - 60:
+            return                                  # команды, отправленные до перезапуска, не выполняем
+        try:
+            replies = await self.handle_command(text, chat_id)
+        except Exception as e:
+            logger.exception(f"Funding monitor: ошибка команды: {e}")
+            replies = [("⚠️ Ошибка при выполнении команды, попробуйте ещё раз", None)]
+        for reply_text, markup in replies:
+            await self.api.reply(chat_id, reply_text, markup)
+
+
+# ---------------------------------------------------------------- запуск
+
+async def monitor_loop(monitor: FundingMonitor, store: FundingStore):
     while True:
         try:
-            config = await load_config()
-            if not config:
-                logger.error("Не удалось загрузить конфиг для funding rates")
-            elif not config.get("global_tracking", True):
-                logger.info("Глобальный мониторинг фандинга отключен в БД (global_tracking=false)")
-            else:
-                await monitor.run_pass(config)
+            settings = await store.load_settings()
+            tokens = await store.load_tokens()
+            if settings["global_tracking"]:
+                await monitor.run_pass(engine_config(settings, tokens))
         except Exception as e:
-            logger.error(f"Error in check_funding_rates: {e}", exc_info=True)
+            logger.error(f"Funding monitor: ошибка прохода: {e}", exc_info=True)
         await asyncio.sleep(CHECK_INTERVAL_SEC)
+
 
 async def run_funding_monitor():
     logger.info("=== ЗАПУСК FUNDING MONITOR ===")
-    try:
-        await check_funding_rates()
-    except Exception as e:
-        logger.critical(f"КРИТИЧЕСКАЯ ОШИБКА В FUNDING MONITOR: {e}", exc_info=True)
+    if not FUNDING_BOT_TOKEN or not CHAT_IDS:
+        logger.error("Funding monitor: FUNDING_BOT_TOKEN или TELEGRAM_CHAT_ID не заданы — не запускаюсь")
+        return
+    if not ALLOWED_USERS:
+        logger.warning("Funding monitor: в TELEGRAM_CHAT_ID нет личного чата — команды бота никто не сможет отправлять")
+    store = FundingStore()
+    monitor = FundingMonitor(fetch_rates, TelegramNotifier(FUNDING_BOT_TOKEN, CHAT_IDS), MongoStateStore())
+    await monitor.load_state()
+    api = BotApi(FUNDING_BOT_TOKEN, "Funding monitor")
+    bot = FundingBot(api, store, fetch_funding, ALLOWED_USERS)
+    await api.set_commands(BOT_COMMANDS)
+    started_at = time.time()
+    await asyncio.gather(monitor_loop(monitor, store), api.poll(lambda u: bot.process_update(u, started_at)))

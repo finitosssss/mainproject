@@ -34,7 +34,8 @@ from pymongo import MongoClient
 
 from utils.http import SessionManager
 from utils.telegram import TelegramManager, _mask
-from utils.exchanges import get_exchange_api
+from utils.funding import PERP_EXCHANGES, Funding, fetch_funding
+from utils.tg_bot import BotApi, kb as _kb, rows as _rows, force_reply
 from utils.logger import setup_logger
 
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../.env'))
@@ -52,9 +53,7 @@ STATE_COLLECTION = "earn_tracker_state"
 DIGEST_STATE_ID = "digest"
 POS_STATE_PREFIX = "pos:"
 
-PERP_EXCHANGES = ["Binance", "Bybit", "OKX", "Bitget", "BingX", "Gate", "Hyperliquid", "Asterdex"]
 EARN_REFRESH_SEC = 300                # ставки Earn меняются не чаще раза в час — 5 минут достаточно
-FUNDING_INTERVAL_CACHE_SEC = 6 * 3600
 DIGEST_GRACE = timedelta(hours=2)     # если контейнер лежал в 08:00 — сводка придёт в течение 2 часов
 MIN_INTERVAL_SEC = 30
 TG_CHUNK_LIMIT = 3800                 # лимит Telegram 4096 символов, оставляем запас
@@ -198,44 +197,6 @@ FETCHERS: Dict[str, Callable[[], Awaitable[Dict[str, Rate]]]] = {
     "Bybit": fetch_bybit,
     "OKX": fetch_okx,
 }
-
-
-# ---------- Фандинг ----------
-
-@dataclass
-class Funding:
-    exchange: str
-    rate: float                   # % за один расчёт (шорт получает при > 0, платит при < 0)
-    next_time: Optional[int]      # мс, ближайший расчёт
-    interval_h: float             # интервал расчёта, часов
-
-    @property
-    def apr(self) -> float:
-        return self.rate * (24 / self.interval_h) * 365
-
-
-_interval_cache: Dict[Tuple[str, str], Tuple[float, float]] = {}
-
-
-async def fetch_funding(exchange: str, token: str) -> Optional[Funding]:
-    try:
-        api = get_exchange_api(exchange)
-    except ValueError:
-        return None
-    session = await SessionManager.get_session()
-    rate, next_time = await api.fetch_funding_rate(session, token)
-    if rate is None:
-        return None
-    key = (exchange, token)
-    cached = _interval_cache.get(key)
-    if not cached or time.time() - cached[1] > FUNDING_INTERVAL_CACHE_SEC:
-        hours = await api.fetch_funding_interval_hours(session, token)
-        if hours and hours > 0:
-            cached = (float(hours), time.time())
-            _interval_cache[key] = cached
-    if not cached:
-        logger.warning(f"{exchange} {token}: интервал фандинга неизвестен — считаю 8 ч")
-    return Funding(exchange, rate, next_time or None, cached[0] if cached else 8.0)
 
 
 # ---------- Настройки ----------
@@ -531,15 +492,7 @@ USAGE = (
 TOKEN_RE = re.compile(r"[A-Z0-9]{1,20}")
 CANCEL_BTN = ("✖ Отмена", "x")
 AWAIT_TOKEN_SEC = 600                   # сколько ждать тикер после /add без аргумента
-ASK_TOKEN_KB = {"force_reply": True, "input_field_placeholder": "Тикер, например BARD"}
-
-
-def _kb(rows: List[List[Tuple[str, str]]]) -> dict:
-    return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in rows]}
-
-
-def _rows(buttons: List[Tuple[str, str]], per_row: int) -> List[List[Tuple[str, str]]]:
-    return [buttons[i:i + per_row] for i in range(0, len(buttons), per_row)]
+ASK_TOKEN_KB = force_reply("Тикер, например BARD")
 
 
 Screen = Tuple[str, Optional[dict]]     # (текст, клавиатура)
@@ -1025,21 +978,6 @@ class EarnTracker:
         for reply_text, kb in replies:
             await self.tg.reply(chat_id, reply_text, kb)
 
-    async def poll_commands(self, get_updates: Callable[[Optional[int]], Awaitable[list]], started_at: float):
-        offset = None
-        while True:
-            try:
-                updates = await get_updates(offset)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning(f"Earn tracker: getUpdates: {_clean(e)}")
-                await self.pause(10)
-                continue
-            for update in updates:
-                offset = update["update_id"] + 1
-                await self.process_update(update, started_at)
-
     # --- главный цикл ---
 
     async def run_loop(self):
@@ -1064,71 +1002,16 @@ class EarnTracker:
 
 # ---------- Telegram ----------
 
-def _clean(e) -> str:
-    """Текст ошибки без токена бота (aiohttp кладёт URL с токеном в сообщения об ошибках)."""
-    return str(e).replace(BOT_TOKEN, "***") if BOT_TOKEN else str(e)
-
-
-async def _tg_api(method: str, **params):
-    session = await SessionManager.get_session()
-    async with session.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", json=params) as resp:
-        data = await resp.json(content_type=None)
-    if not data.get("ok"):
-        raise RuntimeError(f"{method}: {data.get('error_code')} {data.get('description')}")
-    return data["result"]
-
-
-async def _get_updates(offset: Optional[int]) -> list:
-    params = {"timeout": 25, "allowed_updates": ["message", "callback_query"]}   # < 30 с — таймаут aiohttp-сессии
-    if offset is not None:
-        params["offset"] = offset
-    return await _tg_api("getUpdates", **params)
-
-
 async def _send_all(text: str, silent: bool) -> bool:
     return bool(await TelegramManager.send_html(BOT_TOKEN, CHAT_IDS, text, silent=silent))
-
-
-class TelegramUI:
-    """Ответы на команды и кнопки через Bot API (с inline-клавиатурами)."""
-
-    async def reply(self, chat_id: str, text: str, kb: Optional[dict] = None) -> bool:
-        params = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
-        if kb:
-            params["reply_markup"] = kb
-        try:
-            await _tg_api("sendMessage", **params)
-            return True
-        except Exception as e:
-            logger.error(f"Earn tracker: не удалось ответить в {_mask(chat_id)}: {_clean(e)}")
-            return False
-
-    async def edit(self, chat_id: str, message_id: int, text: str, kb: Optional[dict] = None) -> bool:
-        params = {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML",
-                  "disable_web_page_preview": True}
-        if kb:
-            params["reply_markup"] = kb
-        try:
-            await _tg_api("editMessageText", **params)
-            return True
-        except Exception as e:
-            if "not modified" in str(e):
-                return True
-            logger.error(f"Earn tracker: не удалось обновить сообщение в {_mask(chat_id)}: {_clean(e)}")
-            return False
-
-    async def answer(self, callback_id: str, text: Optional[str] = None):
-        try:
-            await _tg_api("answerCallbackQuery", callback_query_id=callback_id, **({"text": text} if text else {}))
-        except Exception as e:
-            logger.warning(f"Earn tracker: answerCallbackQuery: {_clean(e)}")
 
 
 async def run_earn_tracker():
     if not BOT_TOKEN or not CHAT_IDS:
         logger.error("Earn tracker: EARN_TRACKER_BOT_TOKEN или EARN_TRACKER_CHAT_IDS не заданы — не запускаюсь")
         return
-    tracker = EarnTracker(FETCHERS, fetch_funding, _send_all, TelegramUI(), MongoStore(), CHAT_IDS)
+    api = BotApi(BOT_TOKEN, "Earn tracker")
+    tracker = EarnTracker(FETCHERS, fetch_funding, _send_all, api, MongoStore(), CHAT_IDS)
     while True:
         try:
             await tracker.load_state()
@@ -1138,12 +1021,9 @@ async def run_earn_tracker():
             logger.error(f"Earn tracker: MongoDB недоступна, повтор через 60 с: {e}")
             await asyncio.sleep(60)
     started_at = time.time()
-    try:
-        await _tg_api("setMyCommands", commands=BOT_COMMANDS)
-    except Exception as e:
-        logger.warning(f"Earn tracker: не удалось задать меню команд: {_clean(e)}")
+    await api.set_commands(BOT_COMMANDS)
     logger.info("Earn tracker запущен")
-    await asyncio.gather(tracker.run_loop(), tracker.poll_commands(_get_updates, started_at))
+    await asyncio.gather(tracker.run_loop(), api.poll(lambda u: tracker.process_update(u, started_at)))
 
 
 if __name__ == "__main__":

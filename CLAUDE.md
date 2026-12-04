@@ -18,12 +18,14 @@ mainproject-main/
     │   ├── earn_tracker.py   # сводки Earn утром/вечером + позиции Earn/хедж (/add) → алерты чистой доходности и фандинга
     │   ├── setup_accounts.py # CLI: добавить Telethon-аккаунт (логин, session_string → MongoDB)
     │   ├── test_notification.py # ручная проверка отправки алерта
-    │   ├── funding_monitor.py  # ставки фандинга ниже порога перед расчётом (сейчас выключен)
+    │   ├── funding_monitor.py  # фандинг пробил порог (±) перед расчётом; токены и настройки — командами бота
     │   └── utils/
     │       ├── exchanges.py  # ExchangeAPI + адаптеры: Bybit, Binance, OKX, Bitget, BingX,
     │       │                 #   Gate, Hyperliquid, Asterdex; фабрика get_exchange_api()
     │       ├── http.py       # общий aiohttp SessionManager + fetch_json
     │       ├── telegram.py   # TelegramManager, escape_markdown
+    │       ├── tg_bot.py     # BotApi: команды, inline-кнопки, getUpdates (earn_tracker, funding_monitor)
+    │       ├── funding.py    # Funding/fetch_funding: ставка, расчёт, интервал → годовые; PERP_EXCHANGES
     │       └── logger.py
     ├── requirements.txt
     ├── Dockerfile            # python:3.12-slim, CMD python src/main.py
@@ -33,12 +35,13 @@ mainproject-main/
     └── aci_template.yaml
 ```
 
-Включение/выключение ботов — комментарии в `asyncio.gather()` в `main.py`. Сейчас работают `volume_tracker`, `telegram_tracker` и `earn_tracker`.
+Включение/выключение ботов — комментарии в `asyncio.gather()` в `main.py`. Сейчас работают все четыре: `volume_tracker`, `telegram_tracker`, `earn_tracker`, `funding_monitor`.
 
 ## Конфигурация
 
 - **MongoDB** — у каждого бота своя база и коллекция (имена в env `MONGO_DB_NAME_*` / `MONGO_COLLECTION_NAME_*`), у каждого документа флаг `global_tracking`. Схемы описаны в `README.md`. Конфиги перечитываются на лету — менять поведение бота часто можно без деплоя.
 - `earn_tracker`: база `earn_tracker`, настройки — документ `_id: "settings"` в `earn_tracker_collection` (env `MONGO_DB_NAME_EARN_TRACKER` / `MONGO_COLLECTION_NAME_EARN_TRACKER`) с группами `digest` и `positions` (схема — в README; нет поля — `DEFAULT_SETTINGS` + тихое предупреждение). Позиции — `earn_tracker_positions`, состояние — `earn_tracker_state`. Свой бот `EARN_TRACKER_BOT_TOKEN` → `EARN_TRACKER_CHAT_IDS`, команды (/add, /edit, /delete, /list, /top) и inline-кнопки выбора бирж (callback_data `e|h|c|s|d|D|x`) — через getUpdates, поэтому не запускать его локально параллельно с продом (409). Ставки Binance — из недокументированного публичного API сайта (`bapi`). Интервал фандинга — `fetch_funding_interval_hours` в адаптерах `utils/exchanges.py`.
+- `funding_monitor`: настройки — документ `_id: "settings"` в `funding_monitor_collection` (`global_tracking`, `defaults`, `antispam`), токены — `funding_monitor_tokens` (пишет бот), инциденты — `funding_monitor_state`. Бот `FUNDING_BOT_TOKEN`, алерты во все `TELEGRAM_CHAT_ID`, команды принимаются только от пользователей, чьи личные чаты (id > 0) есть в `TELEGRAM_CHAT_ID`. Порог со знаком: минус — сигнал ниже, плюс — выше.
 - `telegram_tracker`: база `tg_message_tracker`, коллекция `message_tracker`, один документ с фиксированным `_id` (`DOC_ID` в коде) с полями `accounts` и `targets`. В `accounts` лежат `api_id`, `api_hash` и `session_string` Telethon — это полный доступ к Telegram-аккаунтам владельца.
 - **`.env`** в корне репозитория (модули грузят его как `../../.env` от `src/`). Ключевые переменные: `MONGO_URI`, токены ботов `*_TOKEN`, чаты `*_CHAT_IDS` / `TELEGRAM_CHAT_ID`, `TELEGRAM_TRACKER_BOT_TOKEN`, `TELEGRAM_TRACKER_CHAT_IDS`, `EARN_TRACKER_BOT_TOKEN`, `EARN_TRACKER_CHAT_IDS`.
 - Новая переменная окружения должна попасть в три места: код (`os.getenv`), `.env` и список `env_vars` в `generate_aci_yaml.py` — иначе в Azure её не будет.
