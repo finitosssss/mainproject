@@ -13,7 +13,7 @@ mainproject-main/
 └── funding_checker/
     ├── src/
     │   ├── main.py           # точка входа: asyncio.gather() запускает включённые боты
-    │   ├── volume_tracker.py # аномальные объёмы, серии зелёных свечей, затишье, пачки сделок (движок проверок)
+    │   ├── volume_tracker.py # аномальные объёмы + по выбору: серии зелёных свечей, затишье (движок проверок)
     │   ├── volume_bot.py     # команды volume-бота: пары и проверки кнопками → volume_tracker_tokens
     │   ├── telegram_tracker.py # Telethon user-аккаунты слушают сообщения от target-аккаунтов → алерт ботом
     │   ├── earn_tracker.py   # сводки Earn утром/вечером + позиции Earn/хедж (/add) → алерты чистой доходности и фандинга

@@ -1,7 +1,7 @@
 """Команды бота volume_tracker: токены (полные пары, например BTCUSDT или BTCUSDC) и все их проверки — кнопками.
 
-Карточка токена: 🏦 биржи (только где есть спот-пара; можно задать свой тикер для биржи), 🚨 аномальный объём,
-🟢 зелёные свечи, 📉 затишье (низкая волатильность на 3 свечах), 💰 пачки сделок, 📋 копия настроек другого токена.
+Карточка пары: основное — 🏦 биржи (только где есть спот-пара; можно задать свой тикер для биржи) и 🚨 аномальный
+объём; отдельные проверки свечей, включаются для каждой пары — 🟢 зелёные свечи и 📉 затишье (3 свечи).
 Сохранённые токены лежат в MongoDB (volume_tracker_tokens), проверки в volume_tracker.py перечитывают их раз в минуту.
 Алерты по-прежнему уходят в VOLUME_TRACKER_CHAT_IDS; управлять могут только VOLUME_TRACKER_ADMIN_IDS.
 """
@@ -22,7 +22,7 @@ from utils.exchanges import get_exchange_api
 from utils.telegram import _mask
 from utils.tg_bot import BotApi, kb, rows, force_reply
 from volume_tracker import (TOKEN, DB_NAME, COLLECTION_NAME, TOKENS_COLLECTION, SETTINGS_ID, parse_settings,
-                            split_pair, format_symbol_for_exchange, parse_token_range, _get_mongo_client)
+                            split_pair, format_symbol_for_exchange, _get_mongo_client)
 
 logger = setup_logger("volume_bot")
 
@@ -48,7 +48,6 @@ DEFAULT_CHECKS = {
     "volume": {"enabled": True, "min_usd": 50_000.0, "max_volatility": 0.04},
     "green": {"enabled": False, "count": 5, "max_volatility": 0.001},
     "quiet": {"enabled": False, "max_volatility": 0.003},
-    "trades": {"enabled": False, "range": ""},
 }
 
 CMD_ALIASES = {
@@ -80,8 +79,7 @@ USAGE = (
     "Проверки в карточке пары:\n"
     "🚨 объём за минуту больше $X при волатильности свечи не выше Y%\n"
     "🟢 N зелёных минуток подряд, каждая с волатильностью не выше Z%\n"
-    "📉 затишье: 3 закрытые минутки подряд с волатильностью не выше Z%\n"
-    "💰 пачки сделок: за 10 минут 40+ из 50+ сделок с размером в диапазоне (в токенах)"
+    "📉 затишье: 3 закрытые минутки подряд с волатильностью не выше Z%"
 )
 
 Screen = Tuple[str, Optional[dict]]
@@ -127,23 +125,8 @@ def parse_count(text: str) -> Optional[int]:
     return value if 1 <= value <= 30 else None
 
 
-def parse_range(text: str) -> Optional[str]:
-    t = text.strip().replace(" ", "").replace(",", ".")
-    try:
-        if "-" in t:
-            a, b = t.split("-", 1)
-            normalized = f"{float(a):g}-{float(b):g}"
-        else:
-            normalized = f"{float(t):g}"
-    except ValueError:
-        return None
-    if "-" in normalized:
-        return normalized if parse_token_range(normalized) else None
-    return normalized if parse_token_range(float(normalized)) else None
-
-
 def checks_line(doc: dict) -> str:
-    v, g, q, t = (doc.get(k) or {} for k in ("volume", "green", "quiet", "trades"))
+    v, g, q = (doc.get(k) or {} for k in ("volume", "green", "quiet"))
     parts = []
     if v.get("enabled"):
         parts.append(f"🚨 &gt; {usd(v['min_usd'])} · ≤ {pct(v['max_volatility'])}")
@@ -151,8 +134,6 @@ def checks_line(doc: dict) -> str:
         parts.append(f"🟢 {g['count']} свечей ≤ {pct(g['max_volatility'])}")
     if q.get("enabled"):
         parts.append(f"📉 ≤ {pct(q['max_volatility'])}")
-    if t.get("enabled") and t.get("range"):
-        parts.append(f"💰 {html.escape(t['range'])}")
     return "   ".join(parts) if parts else "⛔ все проверки выключены"
 
 
@@ -291,18 +272,24 @@ class VolumeBot:
         c = d.checks
         title = f"✏️ <b>{p}</b> — изменение" if d.editing else f"➕ <b>{p}</b> — проверьте и сохраните"
         ex_list = ", ".join(f"{ex} ({html.escape(d.symbol_for(ex))})" for ex in d.exchanges) or "<b>не выбраны</b>"
-        v, g, q, t = c["volume"], c["green"], c["quiet"], c["trades"]
-        on = lambda x: "✅" if x.get("enabled") else "⛔"
-        lines = [title, "",
-                 f"🏦 Биржи: {ex_list}",
-                 f"🚨 Объём: {on(v)} &gt; {usd(v['min_usd'])} за минуту при волатильности ≤ {pct(v['max_volatility'])}",
-                 f"🟢 Свечи: {on(g)} {g['count']} зелёных подряд, каждая ≤ {pct(g['max_volatility'])}",
-                 f"📉 Затишье: {on(q)} 3 свечи подряд ≤ {pct(q['max_volatility'])}",
-                 f"💰 Сделки: {on(t)} " + (f"размер {html.escape(t['range'])} токенов" if t.get("range") else "диапазон не задан")]
+        v, g, q = c["volume"], c["green"], c["quiet"]
+        vol_s = (f"🚨 Объём &gt; {usd(v['min_usd'])} за минуту при волатильности ≤ {pct(v['max_volatility'])}"
+                 if v.get("enabled") else "🚨 Объём — выкл")
+        green_s = (f"🟢 Свечи — вкл: {g['count']} зелёных подряд, каждая ≤ {pct(g['max_volatility'])}"
+                   if g.get("enabled") else "🟢 Свечи — выкл")
+        quiet_s = (f"📉 Затишье — вкл: 3 свечи подряд ≤ {pct(q['max_volatility'])}"
+                   if q.get("enabled") else "📉 Затишье — выкл")
+        lines = [title, "", "<b>Основное</b>", f"🏦 Биржи: {ex_list}", vol_s,
+                 "", "<b>Отдельные проверки</b>", green_s, quiet_s]
+        if not any(x.get("enabled") for x in (v, g, q)):
+            lines.append("\n⚠️ Все проверки выключены — алертов по этой паре не будет")
         if d.paused:
             lines.append("\n⏸ Пара на паузе — включите в /list")
-        buttons = [[("🏦 Биржи", f"ex|{did}"), ("🚨 Объём", f"v|{did}"), ("🟢 Свечи", f"g|{did}")],
-                   [("📉 Затишье", f"q|{did}"), ("💰 Сделки", f"t|{did}"), ("📋 Как у…", f"cp|{did}")],
+        sw = lambda x: "вкл ✅" if x.get("enabled") else "выкл ⛔"
+        buttons = [[("🏦 Биржи", f"ex|{did}")],
+                   [(f"🚨 {sw(v)}", f"ct|{did}|volume"), ("⚙️ Объём", f"v|{did}")],
+                   [(f"🟢 {sw(g)}", f"ct|{did}|green"), ("⚙️ Свечи", f"g|{did}")],
+                   [(f"📉 {sw(q)}", f"ct|{did}|quiet"), ("⚙️ Затишье", f"q|{did}")],
                    [("✅ Сохранить", f"sv|{did}"), CANCEL] if d.exchanges else [CANCEL]]
         return "\n".join(lines), kb(buttons)
 
@@ -353,25 +340,10 @@ class VolumeBot:
             b2 = [(mark(c["max_volatility"], x) + "≤ " + pct(x), f"sp|{did}|green.max_volatility|{x}") for x in SMALL_VOL_CHOICES]
             extra = [("✏️ Своё N", f"in|{did}|green.count"), ("✏️ Своя волат.", f"in|{did}|green.max_volatility")]
             return text, kb([toggle] + rows(b1, 4) + rows(b2, 3) + [extra, back])
-        if sec == "quiet":
-            text = (f"📉 <b>{p}</b> — затишье\nАлерт, когда у 3 закрытых минуток подряд волатильность не выше порога "
-                    f"(и не нулевая).\nСейчас: ≤ {pct(c['max_volatility'])}")
-            b2 = [(mark(c["max_volatility"], x) + "≤ " + pct(x), f"sp|{did}|quiet.max_volatility|{x}") for x in SMALL_VOL_CHOICES]
-            return text, kb([toggle] + rows(b2, 3) + [[("✏️ Своя волат.", f"in|{did}|quiet.max_volatility")], back])
-        text = (f"💰 <b>{p}</b> — пачки сделок\nАлерт, когда за 10 минут из последних 50+ сделок 40+ по размеру попадают "
-                f"в диапазон (в токенах). Можно одно число — тогда ±5%.\nСейчас: "
-                + (html.escape(c["range"]) if c.get("range") else "диапазон не задан"))
-        return text, kb([toggle, [("✏️ Задать диапазон", f"in|{did}|trades.range")], back])
-
-    async def screen_copy(self, did: str) -> Screen:
-        d = self._draft(did)
-        if not d:
-            return STALE, None
-        others = [t for t in sorted(await self.store.load_tokens()) if t != d.pair]
-        if not others:
-            return "Других пар пока нет — копировать не с чего.", kb([[("← Назад", f"c|{did}")]])
-        return (f"📋 <b>{html.escape(d.pair)}</b> — скопировать проверки (🚨🟢📉💰) с пары:\n<i>Биржи не копируются.</i>",
-                kb(rows([(t, f"cpf|{did}|{t}") for t in others], 3) + [[("← Назад", f"c|{did}")]]))
+        text = (f"📉 <b>{p}</b> — затишье\nАлерт, когда у 3 закрытых минуток подряд волатильность не выше порога "
+                f"(и не нулевая).\nСейчас: ≤ {pct(c['max_volatility'])}")
+        b2 = [(mark(c["max_volatility"], x) + "≤ " + pct(x), f"sp|{did}|quiet.max_volatility|{x}") for x in SMALL_VOL_CHOICES]
+        return text, kb([toggle] + rows(b2, 3) + [[("✏️ Своя волат.", f"in|{did}|quiet.max_volatility")], back])
 
     async def start_draft(self, pair: str) -> Screen:
         existing = await self.store.get_token(pair)
@@ -389,12 +361,12 @@ class VolumeBot:
             return STALE, None
         if not d.exchanges:
             return await self.card(did)
-        if d.checks["trades"].get("enabled") and not d.checks["trades"].get("range"):
-            d.checks["trades"]["enabled"] = False
         await self.store.save_token(d.pair, d.to_doc())
         self.drafts.pop(did, None)
         doc = d.to_doc()
+        none_on = not any((doc.get(k) or {}).get("enabled") for k in ("volume", "green", "quiet"))
         return (f"✅ <b>{html.escape(d.pair)}</b> сохранена: {', '.join(d.exchanges)}\n{checks_line(doc)}"
+                + ("\n⚠️ Все проверки выключены — алертов по этой паре не будет" if none_on else "")
                 + ("\n⏸ на паузе — включите в /list" if d.paused else "")
                 + "\n<i>Проверки подхватят изменения в течение минуты.</i>"), None
 
@@ -464,17 +436,14 @@ class VolumeBot:
         "green.count": ("Сколько свечей подряд (1–30)", "5"),
         "green.max_volatility": ("Волатильность каждой свечи в %, например <code>0.15</code>", "0.15"),
         "quiet.max_volatility": ("Волатильность в %, например <code>0.25</code>", "0.25"),
-        "trades.range": ("Размер сделки в токенах: диапазон <code>100-500</code> или число <code>250</code> (±5%)", "100-500"),
     }
     PARSERS = {"volume.min_usd": parse_usd, "volume.max_volatility": parse_pct, "green.count": parse_count,
-               "green.max_volatility": parse_pct, "quiet.max_volatility": parse_pct, "trades.range": parse_range}
+               "green.max_volatility": parse_pct, "quiet.max_volatility": parse_pct}
 
     def _set(self, d: Draft, path: str, value):
         sec, key = path.split(".")
         d.checks[sec][key] = value
-        if sec == "trades" and key == "range":
-            d.checks[sec]["enabled"] = True
-        if sec in ("volume", "green", "quiet") and key != "enabled":
+        if key != "enabled":
             d.checks[sec]["enabled"] = True       # выбрали значение — значит, проверка нужна
 
     async def handle_input(self, what: tuple, text: str, chat_id: str) -> Screen:
@@ -560,7 +529,7 @@ class VolumeBot:
         kind, args = parts[0], parts[1:]
         if kind == "x":
             return "Отменено", None
-        if kind in ("c", "ex", "eo", "v", "g", "q", "t", "cp", "sv", "st", "sp", "in", "et", "eoi", "eor", "cpf"):
+        if kind in ("c", "ex", "eo", "v", "g", "q", "sv", "st", "ct", "sp", "in", "et", "eoi", "eor"):
             did = args[0] if args else ""
             d = self._draft(did)
             if not d:
@@ -571,10 +540,8 @@ class VolumeBot:
                 return await self.screen_exchanges(did)
             if kind == "eo":
                 return self.screen_override(did)
-            if kind in ("v", "g", "q", "t"):
-                return self.screen_section(did, {"v": "volume", "g": "green", "q": "quiet", "t": "trades"}[kind])
-            if kind == "cp":
-                return await self.screen_copy(did)
+            if kind in ("v", "g", "q"):
+                return self.screen_section(did, {"v": "volume", "g": "green", "q": "quiet"}[kind])
             if kind == "sv":
                 return await self.save(did)
             if kind == "et" and len(args) == 2 and args[1].isdigit() and int(args[1]) < len(EXCHANGES):
@@ -595,15 +562,14 @@ class VolumeBot:
                                               f"(например <code>UBTC</code> на Hyperliquid):",
                                      force_reply(d.symbol_for(ex)))
                 return None
+            if kind == "ct" and len(args) == 2 and args[1] in ("volume", "green", "quiet"):
+                d.checks[args[1]]["enabled"] = not d.checks[args[1]].get("enabled")   # быстрый переключатель на карточке
+                return await self.card(did)
             if kind == "st" and len(args) == 2 and args[1] in d.checks:
                 sec = args[1]
-                if sec == "trades" and not d.checks[sec].get("enabled") and not d.checks[sec].get("range"):
-                    self.awaiting[chat_id] = (("value", did, "trades.range"), self.clock())
-                    await self.api.reply(chat_id, self.PROMPTS["trades.range"][0], force_reply("100-500"))
-                    return None
                 d.checks[sec]["enabled"] = not d.checks[sec].get("enabled")
                 return self.screen_section(did, sec)
-            if kind == "sp" and len(args) == 3 and args[1] in self.PARSERS and args[1] != "trades.range":
+            if kind == "sp" and len(args) == 3 and args[1] in self.PARSERS:
                 try:
                     value = int(args[2]) if args[1] == "green.count" else float(args[2])
                 except ValueError:
@@ -615,12 +581,6 @@ class VolumeBot:
                 prompt, placeholder = self.PROMPTS[args[1]]
                 await self.api.reply(chat_id, f"✏️ <b>{html.escape(d.pair)}</b>: {prompt}", force_reply(placeholder))
                 return None
-            if kind == "cpf" and len(args) == 2:
-                src = await self.store.get_token(args[1])
-                if not src:
-                    return STALE, None
-                d.checks = Draft.from_doc(args[1], src).checks
-                return await self.card(did)
             return STALE, None
         pair = args[0] if args else ""
         if kind in ("ed", "dl", "DL", "ps", "ad"):

@@ -32,18 +32,11 @@ class ExchangeAPI:
     async def get_available_symbols(self, session: aiohttp.ClientSession, category: str = "spot") -> Set[str]:
         raise NotImplementedError
 
-    async def fetch_recent_trades(self, session: aiohttp.ClientSession, symbol: str, limit: int) -> List[Any]:
-        raise NotImplementedError
-
     async def fetch_klines(self, session: aiohttp.ClientSession, symbol: str, interval: str, limit: int, category: str = "spot") -> List[Any]:
         raise NotImplementedError
 
     def parse_kline(self, kline: Any) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float], Optional[float], Optional[float]]:
         """Returns (timestamp_ms, open, high, low, close, volume)."""
-        raise NotImplementedError
-
-    def parse_trade(self, trade: Any) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[str]]:
-        """Returns (price, size, timestamp_ms, side)."""
         raise NotImplementedError
 
     async def get_server_time(self, session: aiohttp.ClientSession) -> float:
@@ -74,16 +67,6 @@ class BybitAPI(ExchangeAPI):
             logger.error(f"Error in BybitAPI.get_available_symbols: {e}")
         return set()
 
-    async def fetch_recent_trades(self, session, symbol, limit):
-        url = f"https://api.bybit.com/v5/market/recent-trade?category=spot&symbol={symbol}&limit={limit}"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return data.get('result', {}).get('list', [])
-        except Exception: pass
-        return []
-
     async def fetch_klines(self, session, symbol, interval, limit, category="spot"):
         url = f"https://api.bybit.com/v5/market/kline?category={category}&symbol={symbol}&interval={interval}&limit={limit}"
         try:
@@ -97,10 +80,6 @@ class BybitAPI(ExchangeAPI):
     def parse_kline(self, kline):
         try: return float(kline[0]), float(kline[1]), float(kline[2]), float(kline[3]), float(kline[4]), float(kline[5])
         except: return None, None, None, None, None, None
-
-    def parse_trade(self, trade):
-        try: return float(trade.get('price', 0)), float(trade.get('size', 0)), float(trade.get('time', 0)), trade.get('side', 'unknown')
-        except: return None, None, None, None
 
     async def get_server_time(self, session):
         url = "https://api.bybit.com/v5/market/time"
@@ -157,14 +136,6 @@ class BinanceAPI(ExchangeAPI):
             return set()
         return set()
 
-    async def fetch_recent_trades(self, session, symbol, limit):
-        url = f"https://api.binance.com/api/v3/trades?symbol={symbol}&limit={min(limit, 1000)}"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200: return await resp.json()
-        except: pass
-        return []
-
     async def fetch_klines(self, session, symbol, interval, limit, category="spot"):
         interval_map = {"1": "1m", "5": "5m", "15": "15m", "30": "30m", "60": "1h", "240": "4h", "D": "1d"}
         bin_interval = interval_map.get(str(interval), "1m")
@@ -181,12 +152,6 @@ class BinanceAPI(ExchangeAPI):
     def parse_kline(self, kline):
         try: return float(kline[0]), float(kline[1]), float(kline[2]), float(kline[3]), float(kline[4]), float(kline[5])
         except: return None, None, None, None, None, None
-
-    def parse_trade(self, trade):
-        try:
-            side = 'Buy' if trade.get('isBuyerMaker', False) else 'Sell'
-            return float(trade.get('price', 0)), float(trade.get('qty', 0)), float(trade.get('time', 0)), side
-        except: return None, None, None, None
 
     async def get_server_time(self, session):
         url = "https://api.binance.com/api/v3/time"
@@ -230,16 +195,6 @@ class OKXAPI(ExchangeAPI):
             logger.error(f"Error in OKXAPI.get_available_symbols: {e}")
         return set()
 
-    async def fetch_recent_trades(self, session, symbol, limit):
-        url = f"https://www.okx.com/api/v5/market/trades?instId={symbol}&limit={limit}"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return data.get('data', [])
-        except: pass
-        return []
-
     async def fetch_klines(self, session, symbol, interval, limit, category="spot"):
         interval_map = {"1": "1m", "5": "5m", "15": "15m", "30": "30m", "60": "1H", "240": "4H", "D": "1D"}
         okx_interval = interval_map.get(str(interval), "1m")
@@ -256,12 +211,6 @@ class OKXAPI(ExchangeAPI):
     def parse_kline(self, kline):
         try: return float(kline[0]), float(kline[1]), float(kline[2]), float(kline[3]), float(kline[4]), float(kline[5])
         except: return None, None, None, None, None, None
-
-    def parse_trade(self, trade):
-        try:
-            side = 'Buy' if trade.get('side') == 'buy' else 'Sell'
-            return float(trade.get('px', 0)), float(trade.get('sz', 0)), float(trade.get('ts', 0)), side
-        except: return None, None, None, None
 
     async def get_server_time(self, session):
         url = "https://www.okx.com/api/v5/public/time"
@@ -315,16 +264,6 @@ class BitgetAPI(ExchangeAPI):
         except: pass
         return set()
 
-    async def fetch_recent_trades(self, session, symbol, limit):
-        url = f"https://api.bitget.com/api/v2/spot/market/fills?symbol={symbol}&limit={min(limit, 500)}"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return data.get('data', [])
-        except: pass
-        return []
-
     async def fetch_klines(self, session, symbol, interval, limit, category="spot"):
         interval_map = {"1": "1min", "5": "5min", "15": "15min", "30": "30min", "60": "1h", "D": "1day", "240": "4h"}
         bitget_interval = interval_map.get(str(interval), "1min")
@@ -343,12 +282,6 @@ class BitgetAPI(ExchangeAPI):
     def parse_kline(self, kline):
         try: return float(kline[0]), float(kline[1]), float(kline[2]), float(kline[3]), float(kline[4]), float(kline[5])
         except: return None, None, None, None, None, None
-
-    def parse_trade(self, trade):
-        try:
-            side = 'Buy' if trade.get('side') == 'buy' else 'Sell'
-            return float(trade.get('price', 0)), float(trade.get('size', 0)), float(trade.get('ts', 0)), side
-        except: return None, None, None, None
 
     async def get_server_time(self, session):
         url = "https://api.bitget.com/api/v2/public/time"
@@ -407,16 +340,6 @@ class BingXAPI(ExchangeAPI):
         except: pass
         return set()
 
-    async def fetch_recent_trades(self, session, symbol, limit):
-        url = f"https://open-api.bingx.com/openApi/spot/v1/market/trades?symbol={symbol}&limit={min(limit, 100)}"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return data.get('data', [])
-        except: pass
-        return []
-
     async def fetch_klines(self, session, symbol, interval, limit, category="spot"):
         interval_map = {"1": "1m", "5": "5m", "15": "15m", "30": "30m", "60": "1h", "D": "1d", "240": "4h"}
         bingx_interval = interval_map.get(str(interval), "1m")
@@ -435,12 +358,6 @@ class BingXAPI(ExchangeAPI):
     def parse_kline(self, kline):
         try: return float(kline[0]), float(kline[1]), float(kline[2]), float(kline[3]), float(kline[4]), float(kline[5])
         except: return None, None, None, None, None, None
-
-    def parse_trade(self, trade):
-        try:
-            side = 'Buy' if trade.get('isBuyerMaker') is False else 'Sell'
-            return float(trade.get('price', 0)), float(trade.get('qty', 0)), float(trade.get('time', 0)), side
-        except: return None, None, None, None
 
     async def get_server_time(self, session):
         url = "https://open-api.bingx.com/openApi/spot/v1/common/time"
@@ -491,15 +408,6 @@ class GateAPI(ExchangeAPI):
         except: pass
         return set()
 
-    async def fetch_recent_trades(self, session, symbol, limit):
-        url = f"https://api.gateio.ws/api/v4/spot/trades?currency_pair={symbol}&limit={limit}"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    return await resp.json()
-        except: pass
-        return []
-
     async def fetch_klines(self, session, symbol, interval, limit, category="spot"):
         interval_map = {"1": "1m", "5": "5m", "15": "15m", "30": "30m", "60": "1h", "D": "1d", "240": "4h"}
         gate_interval = interval_map.get(str(interval), "1m")
@@ -516,11 +424,6 @@ class GateAPI(ExchangeAPI):
             # volume — в базовой монете, как у остальных бирж (проверки сами умножают на цену)
             return float(kline[0]) * 1000, float(kline[5]), float(kline[3]), float(kline[4]), float(kline[2]), float(kline[6])
         except: return None, None, None, None, None, None
-
-    def parse_trade(self, trade):
-        try:
-            return float(trade.get('price', 0)), float(trade.get('amount', 0)), float(trade.get('create_time', 0)) * 1000, trade.get('side').capitalize()
-        except: return None, None, None, None
 
     async def fetch_funding_rate(self, session, symbol):
         url = f"https://api.gateio.ws/api/v4/futures/usdt/contracts/{symbol}_USDT"
@@ -567,18 +470,6 @@ class HyperliquidAPI(ExchangeAPI):
         meta = await self._get_spot_meta(session)
         return set(meta.keys())
 
-    async def fetch_recent_trades(self, session, symbol, limit):
-        meta = await self._get_spot_meta(session)
-        coin = meta.get(symbol)
-        if not coin: return []
-        url = "https://api.hyperliquid.xyz/info"
-        payload = {"type": "recentTrades", "coin": coin}
-        try:
-            async with session.post(url, json=payload) as resp:
-                if resp.status == 200: return await resp.json()
-        except: pass
-        return []
-
     async def fetch_klines(self, session, symbol, interval, limit, category="spot"):
         meta = await self._get_spot_meta(session)
         coin = meta.get(symbol)
@@ -597,12 +488,6 @@ class HyperliquidAPI(ExchangeAPI):
         try: # HL: t (open time), T (close time), o, h, l, c, v
             return float(kline.get('t', 0)), float(kline.get('o', 0)), float(kline.get('h', 0)), float(kline.get('l', 0)), float(kline.get('c', 0)), float(kline.get('v', 0))
         except: return None, None, None, None, None, None
-
-    def parse_trade(self, trade):
-        try: # HL: px, sz, side (A/B), time, tid
-            side = 'Buy' if trade.get('side') == 'B' else 'Sell'
-            return float(trade.get('px', 0)), float(trade.get('sz', 0)), float(trade.get('time', 0)), side
-        except: return None, None, None, None
 
     async def fetch_funding_rate(self, session, symbol):
         url = "https://api.hyperliquid.xyz/info"
@@ -642,14 +527,6 @@ class AsterdexAPI(ExchangeAPI):
         except: pass
         return set()
 
-    async def fetch_recent_trades(self, session, symbol, limit):
-        url = f"https://api.asterdex.com/fapi/v1/trades?symbol={symbol}&limit={limit}"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200: return await resp.json()
-        except: pass
-        return []
-
     async def fetch_klines(self, session, symbol, interval, limit, category="spot"):
         interval_map = {"1": "1m", "5": "5m", "15": "15m", "30": "30m", "60": "1h", "D": "1d", "240": "4h"}
         ast_interval = interval_map.get(str(interval), "1m")
@@ -663,12 +540,6 @@ class AsterdexAPI(ExchangeAPI):
     def parse_kline(self, kline):
         try: return float(kline[0]), float(kline[1]), float(kline[2]), float(kline[3]), float(kline[4]), float(kline[5])
         except: return None, None, None, None, None, None
-
-    def parse_trade(self, trade):
-        try:
-            side = 'Buy' if trade.get('isBuyerMaker', False) is False else 'Sell'
-            return float(trade.get('price', 0)), float(trade.get('qty', 0)), float(trade.get('time', 0)), side
-        except: return None, None, None, None
 
     async def fetch_funding_rate(self, session, symbol):
         url = f"https://fapi.asterdex.com/fapi/v1/premiumIndex?symbol={symbol}USDT"

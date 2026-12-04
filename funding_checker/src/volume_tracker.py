@@ -39,7 +39,6 @@ bot = TelegramManager.get_bot(TOKEN) if TOKEN else None
 logger = setup_logger("volume_tracker")
 
 # Cache configuration
-CACHE_TTL = 60
 CONFIG_CACHE_TTL = 60
 
 @dataclass
@@ -112,7 +111,6 @@ def legacy_token_config(pair: str, doc: Dict) -> Dict:
     volume = doc.get("volume") or {}
     green = doc.get("green") or {}
     quiet = doc.get("quiet") or {}
-    trades = doc.get("trades") or {}
     token = {
         "symbol": pair,
         "enabled": True,
@@ -129,8 +127,6 @@ def legacy_token_config(pair: str, doc: Dict) -> Dict:
                                   "volatility_thresholds": [float(green.get("max_volatility") or 0)] * count}
     if quiet.get("enabled") and quiet.get("max_volatility"):
         token["volty_handels"] = float(quiet["max_volatility"])
-    if trades.get("enabled") and trades.get("range"):
-        token["tokens_transactions"] = trades["range"]
     return token
 
 def build_exchange_configs(tokens: Dict[str, Dict]) -> List[Dict]:
@@ -234,9 +230,7 @@ def get_token_config_for_exchange(exchange_doc: Dict) -> Dict:
                         config["volty_handels"] = token["volty_handels"]
                     elif "solo_volatility" in token:
                         config["volty_handels"] = token["solo_volatility"]
-                    if "tokens_transactions" in token:
-                        config["tokens_transactions"] = token["tokens_transactions"]
-                    elif "number_of_handles" in token:
+                    if "number_of_handles" in token:
                         config["green_candles"] = {
                             "count": token["number_of_handles"],
                             "volatility_thresholds": [config["volatility"]] * token["number_of_handles"]
@@ -379,77 +373,6 @@ async def check_solo_volatility_for_symbols(api: ExchangeAPI, symbols_config, kl
         except Exception as e:
             logger.warning(f"[{api.exchange_name.upper()}] solo_volatility check failed for {symbol}: {e}")
 
-def parse_token_range(tokens_transactions):
-    if not tokens_transactions or tokens_transactions == 0: return None
-    try:
-        if isinstance(tokens_transactions, str) and '-' in tokens_transactions:
-            parts = tokens_transactions.split('-')
-            if len(parts) == 2:
-                mini, maxi = float(parts[0].strip()), float(parts[1].strip())
-                if mini >= 0 and maxi >= mini: return (mini, maxi)
-        elif isinstance(tokens_transactions, (int, float)) and tokens_transactions > 0:
-            return (tokens_transactions * 0.95, tokens_transactions * 1.05)
-    except: pass
-    return None
-
-async def check_token_transactions_for_symbols(api: ExchangeAPI, symbols_config):
-    session = await SessionManager.get_session()
-    symbols_to_check = {}
-    for symbol, config in symbols_config.items():
-        if not config.get("enabled", True) or 'tokens_transactions' not in config: continue
-        tokens_range = parse_token_range(config['tokens_transactions'])
-        if tokens_range: symbols_to_check[symbol] = tokens_range
-    if not symbols_to_check: return
-    all_trades = {}
-    for symbol in symbols_to_check.keys():
-        cache_key = f"{api.exchange_name}_trades_{symbol}_100"
-        cached = get_cached_data(cache_key, _api_cache)
-        if cached is not None:
-            all_trades[symbol] = cached
-        else:
-            trades = await api.fetch_recent_trades(session, symbol, 100)
-            all_trades[symbol] = trades
-            set_cache_data(cache_key, trades, CACHE_TTL, _api_cache)
-
-    for symbol, (min_t, max_t) in symbols_to_check.items():
-        try:
-            trades = all_trades.get(symbol, [])
-            if len(trades) < 50: continue
-            matching = []
-            analyzed = 0
-            current_time = time.time()
-            ten_mins_ago = (current_time - 600) * 1000
-            for t in trades:
-                price, size, ts, side = api.parse_trade(t)
-                if price is None: continue
-                if ts < ten_mins_ago: continue
-                if price > 0:
-                    analyzed += 1
-                    if min_t <= size <= max_t:
-                        matching.append({'size': size, 'price': price, 'time': ts, 'side': side})
-            if analyzed >= 50:
-                m_count = len(matching)
-                if m_count >= 40:
-                    cache_key = f"{api.exchange_name}_tok_tx_{symbol}_{min_t}_{max_t}"
-                    last_alert = get_cached_data(cache_key, _api_cache)
-                    if last_alert is None or (current_time - last_alert) > 300:
-                        matching.sort(key=lambda x: x['time'], reverse=True)
-                        m_perc = (m_count / analyzed) * 100
-                        msg = f"💰 [{api.exchange_name.upper()}] {symbol}: МАССОВЫЕ СДЕЛКИ В ДИАПАЗОНЕ!\n\n"
-                        msg += f"📊 {m_count} из {analyzed} сделок ({m_perc:.1f}%) в диапазоне {min_t}-{max_t} токенов\n\n"
-                        for i, tr in enumerate(matching[:5]):
-                            t_fmt = time.strftime('%H:%M:%S', time.gmtime(tr['time']/1000))
-                            e = "🟢" if tr['side'] == 'Buy' else "🔴" if tr['side'] == 'Sell' else "⚪"
-                            msg += f"{e} {tr['size']:.2f} токенов по ${tr['price']:.6f} в {t_fmt}\n"
-                        for chat_id in CHAT_IDS:
-                            try:
-                                if bot: await bot.send_message(chat_id=chat_id, text=msg)
-                            except Exception as te:
-                                logger.error(f"Telegram error: {te}")
-                        set_cache_data(cache_key, current_time, 300, _api_cache)
-        except Exception as e:
-            logger.warning(f"[{api.exchange_name.upper()}] token_transactions check failed for {symbol}: {e}")
-
 async def check_volume_rest_for_exchange(exchange_doc: Dict):
     exchange_name = exchange_doc.get("exchange", "bybit")
     try:
@@ -495,7 +418,6 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
             klines = CycleKlines(api, session, token_config)
             await check_green_candles_for_symbols(api, token_config, klines)
             await check_solo_volatility_for_symbols(api, token_config, klines)
-            await check_token_transactions_for_symbols(api, token_config)
             
             for symbol in filtered:
                 try:
