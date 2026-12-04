@@ -98,8 +98,7 @@ async def handle_new_message(event, account_name, client):
         sender_id = event.sender_id
         sender_username = sender.username if hasattr(sender, 'username') else None
         
-        logger.info(f"DEBUG: Incoming message on '{account_name}' from sender_id={sender_id}, username={sender_username}, text={event.text[:50] if event.text else '[No text]'}")
-        
+        # Посторонние сообщения (личные переписки аккаунтов) в лог не пишем — только совпадения с целями ниже
         # Check if the sender matches any target
         matched_target = None
         for target in global_targets:
