@@ -512,24 +512,26 @@ CMD_ALIASES = {
     "help": "help", "start": "help", "помощь": "help",
 }
 BOT_COMMANDS = [
-    {"command": "add", "description": "Добавить позицию: /add BARD — биржи выберете кнопками"},
-    {"command": "edit", "description": "Изменить биржи позиции: /edit BARD"},
-    {"command": "delete", "description": "Убрать позицию: /delete BARD"},
+    {"command": "add", "description": "Добавить позицию: /add ТОКЕН, биржи — кнопками"},
+    {"command": "edit", "description": "Изменить биржи позиции"},
+    {"command": "delete", "description": "Убрать позицию"},
     {"command": "list", "description": "Мои позиции и чистая доходность"},
     {"command": "top", "description": "Сводка прямо сейчас"},
     {"command": "help", "description": "Справка"},
 ]
 USAGE = (
     "<b>Команды</b>\n"
-    "/add BARD — добавить позицию: бот спросит кнопками, где Earn и где шорт\n"
-    "/edit BARD — поменять биржи позиции\n"
-    "/delete BARD — убрать позицию\n"
+    "/add ТОКЕН — добавить позицию: бот спросит кнопками, где Earn и где шорт\n"
+    "/edit — поменять биржи позиции\n"
+    "/delete — убрать позицию\n"
     "/list — позиции, чистая доходность, кнопки «изменить/удалить»\n"
     "/top — сводка прямо сейчас\n\n"
     f"Earn: {', '.join(FETCHERS)}\nШорт: {', '.join(PERP_EXCHANGES)}"
 )
 TOKEN_RE = re.compile(r"[A-Z0-9]{1,20}")
 CANCEL_BTN = ("✖ Отмена", "x")
+AWAIT_TOKEN_SEC = 600                   # сколько ждать тикер после /add без аргумента
+ASK_TOKEN_KB = {"force_reply": True, "input_field_placeholder": "Тикер, например BARD"}
 
 
 def _kb(rows: List[List[Tuple[str, str]]]) -> dict:
@@ -570,6 +572,7 @@ class EarnTracker:
         self.fail_streak: Dict[str, int] = {}
         self.outage_reported: Set[str] = set()
         self.config_problems_reported: Optional[Tuple[str, ...]] = None
+        self.awaiting_token: Dict[str, float] = {}   # чат → когда спросили тикер после /add без аргумента
 
     # --- состояние ---
 
@@ -852,11 +855,23 @@ class EarnTracker:
             return []
         cmd = CMD_ALIASES.get(parts[0].lstrip("/").split("@")[0].lower())
         args, st = parts[1:], self.settings
+        asked = self.awaiting_token.pop(chat_id, None)
+        if cmd is None and asked is not None and self.clock() - asked < AWAIT_TOKEN_SEC and len(parts) == 1:
+            token = parts[0].upper().lstrip("$")          # ответ на «Какой токен добавить?»
+            if TOKEN_RE.fullmatch(token):
+                return [await self.screen_earn(token, st)]
         if cmd in ("add", "delete"):
             token = args[0].upper().lstrip("$") if args else ""
-            if not TOKEN_RE.fullmatch(token):
-                return [(f"Укажите тикер: <code>/{parts[0].lstrip('/').split('@')[0].lower()} BARD</code>", None)]
-            return [await (self.screen_earn(token, st) if cmd == "add" else self.screen_delete(token))]
+            if token and not TOKEN_RE.fullmatch(token):
+                return [("Некорректный тикер — только латиница и цифры, например <code>BARD</code>", None)]
+            if cmd == "add":
+                if token:
+                    return [await self.screen_earn(token, st)]
+                if parts[0].lstrip("/").split("@")[0].lower() not in ("edit", "изменить", "измени"):
+                    self.awaiting_token[chat_id] = self.clock()
+                    return [("➕ Какой токен добавить? Напишите тикер, например <code>BARD</code>", ASK_TOKEN_KB)]
+                return [await self.screen_pick("e", "✏️ Какую позицию изменить?")]
+            return [await self.screen_delete(token) if token else await self.screen_pick("d", "🗑 Какую позицию убрать?")]
         if cmd == "list":
             return await self.screen_list(st)
         if cmd == "top":
@@ -877,7 +892,7 @@ class EarnTracker:
             return "Отменено", None
         token = args[0] if args else ""
         if not TOKEN_RE.fullmatch(token):
-            return "Кнопка устарела — начните заново: /add ТИКЕР", None
+            return "Кнопка устарела — начните заново: /add ТОКЕН", None
         if kind == "e" and len(args) == 1:
             return await self.screen_earn(token, st)
         if kind == "d" and len(args) == 1:
@@ -886,7 +901,7 @@ class EarnTracker:
             return await self.do_delete(token)
         earn_ex = _canon(args[1], FETCHERS) if len(args) > 1 else None
         if not earn_ex:
-            return "Кнопка устарела — начните заново: /add ТИКЕР", None
+            return "Кнопка устарела — начните заново: /add ТОКЕН", None
         if kind == "h" and len(args) == 2:
             return await self.screen_hedge(token, earn_ex, st)
         if kind in ("c", "s") and len(args) == 3:
@@ -895,7 +910,7 @@ class EarnTracker:
                 if kind == "c":
                     return await self.screen_confirm(token, earn_ex, hedge_ex, st)
                 return await self.do_save(token, earn_ex, hedge_ex, st)
-        return "Кнопка устарела — начните заново: /add ТИКЕР", None
+        return "Кнопка устарела — начните заново: /add ТОКЕН", None
 
     async def _find_position(self, token: str) -> Optional[Position]:
         return next((p for p in await self.store.load_positions() if p.token == token), None)
@@ -952,6 +967,13 @@ class EarnTracker:
         v.pos = pos
         return "✅ <b>Позиция сохранена</b>\n\n" + render_position(v, st), None
 
+    async def screen_pick(self, kind: str, title: str) -> Screen:
+        """Выбор позиции кнопками (для /edit и /delete без тикера)."""
+        tokens = sorted(p.token for p in await self.store.load_positions())
+        if not tokens:
+            return "Позиций нет. Добавьте: <code>/add ТОКЕН</code>", None
+        return title, _kb(_rows([(t, f"{kind}|{t}") for t in tokens], 3) + [[CANCEL_BTN]])
+
     async def screen_delete(self, token: str) -> Screen:
         t = html.escape(token)
         if not await self._find_position(token):
@@ -969,7 +991,7 @@ class EarnTracker:
         await self.refresh_earn(st)
         views = await self.position_views(st)
         if not views:
-            return [("Позиций нет. Добавьте: <code>/add BARD</code>", None)]
+            return [("Позиций нет. Добавьте: <code>/add ТОКЕН</code>", None)]
         texts = chunk_messages("💼 <b>Ваши позиции</b>", [render_position(v, st) for v in views])
         buttons = [[(f"✏️ {v.pos.token}", f"e|{v.pos.token}"), (f"🗑 {v.pos.token}", f"d|{v.pos.token}")] for v in views]
         return [(t, None) for t in texts[:-1]] + [(texts[-1], _kb(buttons))]
@@ -989,7 +1011,7 @@ class EarnTracker:
                 text, kb = await self.handle_callback(cb.get("data") or "")
             except Exception as e:
                 logger.exception(f"Earn tracker: ошибка кнопки: {e}")
-                text, kb = "⚠️ Ошибка, попробуйте ещё раз: /add ТИКЕР", None
+                text, kb = "⚠️ Ошибка, попробуйте ещё раз: /add ТОКЕН", None
             await self.tg.edit(chat_id, msg.get("message_id"), text, kb)
             return
         text = msg.get("text") or ""
