@@ -1,6 +1,7 @@
 import os
 import asyncio
 import logging
+from datetime import datetime, timezone
 from pymongo import MongoClient
 from bson import ObjectId
 from dotenv import load_dotenv
@@ -72,6 +73,18 @@ def update_target_id_in_db(username, telegram_id):
         logger.info(f"Saved telegram_id {telegram_id} for target @{username} in MongoDB.")
     except Exception as e:
         logger.error(f"Failed to save target telegram_id in DB: {e}")
+    finally:
+        client.close()
+
+def update_account_status(session_string, fields):
+    """Отметка о проверке аккаунта при старте: статус, последние 4 цифры номера, Telegram ID.
+    Аккаунт ищется по session_string (уникален), полный номер не сохраняется."""
+    client, col = get_db_collection()
+    try:
+        col.update_one({"_id": DOC_ID, "accounts.session_string": session_string},
+                       {"$set": {f"accounts.$.{k}": v for k, v in fields.items()}})
+    except Exception as e:
+        logger.error(f"Failed to save account status in DB: {e}")
     finally:
         client.close()
 
@@ -322,9 +335,11 @@ async def run_telegram_tracker():
         logger.info(f"Initializing Telegram Client for: {name}...")
         try:
             client = TelegramClient(StringSession(session_str), api_id, api_hash)
-            clients.append((client, name))
+            clients.append((client, name, session_str))
         except Exception as e:
             logger.error(f"Account '{name}' has an invalid session string — skipping. Re-authorize via setup_accounts.py. Error: {e}")
+            await asyncio.to_thread(update_account_status, session_str,
+                                    {"status": "invalid_session", "checked_at": datetime.now(timezone.utc)})
         
     if not clients:
         logger.error("No valid Telegram clients could be initialized.")
@@ -332,14 +347,19 @@ async def run_telegram_tracker():
 
     # Connect all clients, get real username and register message handlers
     connected_clients = []
-    for client, fallback_name in clients:
+    for client, fallback_name, session_str in clients:
         try:
             await asyncio.wait_for(client.connect(), timeout=30)
             if not await asyncio.wait_for(client.is_user_authorized(), timeout=15):
                 logger.error(f"Client '{fallback_name}' session is unauthorized. Login might have expired.")
+                await asyncio.to_thread(update_account_status, session_str,
+                                        {"status": "unauthorized", "checked_at": datetime.now(timezone.utc)})
                 continue
 
             me = await client.get_me()
+            await asyncio.to_thread(update_account_status, session_str, {
+                "status": "ok", "checked_at": datetime.now(timezone.utc),
+                "telegram_id": me.id, "phone_tail": (me.phone or "")[-4:]})
             # Use @username if available, otherwise fall back to ID
             if me.username:
                 display_name = f"{me.first_name} (@{me.username})"
@@ -356,6 +376,8 @@ async def run_telegram_tracker():
             connected_clients.append((client, display_name))
         except Exception as e:
             logger.error(f"Failed to connect client '{fallback_name}': {e}")
+            await asyncio.to_thread(update_account_status, session_str, {
+                "status": f"error: {type(e).__name__}", "checked_at": datetime.now(timezone.utc)})
 
     if not connected_clients:
         logger.error("No clients connected successfully.")
