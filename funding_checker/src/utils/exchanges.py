@@ -5,6 +5,25 @@ from typing import List, Optional, Tuple, Set, Any
 
 logger = logging.getLogger(__name__)
 
+_FUNDING_INFO_CACHE: dict = {}   # url -> (время загрузки, {symbol: часы})
+
+
+async def _funding_info_hours(session, url: str, symbol: str, default: float = 8.0) -> Optional[float]:
+    """Binance/Asterdex: /fundingInfo перечисляет только символы с нестандартным интервалом. Кэш — 1 час."""
+    cached = _FUNDING_INFO_CACHE.get(url)
+    if not cached or time.time() - cached[0] > 3600:
+        try:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json(content_type=None)
+            cached = (time.time(), {x["symbol"]: float(x["fundingIntervalHours"]) for x in data if x.get("fundingIntervalHours")})
+            _FUNDING_INFO_CACHE[url] = cached
+        except Exception:
+            return None
+    return cached[1].get(symbol, default)
+
+
 class ExchangeAPI:
     """Base class for all exchange API implementations."""
     def __init__(self, exchange_name: str):
@@ -35,6 +54,10 @@ class ExchangeAPI:
         """symbol — базовый токен ("BTC"); адаптер сам строит символ USDT-перпетуала биржи.
         Returns (funding_rate_in_percent, next_funding_time_ms)."""
         raise NotImplementedError
+
+    async def fetch_funding_interval_hours(self, session: aiohttp.ClientSession, symbol: str) -> Optional[float]:
+        """symbol — базовый токен. Интервал расчёта фандинга USDT-перпетуала в часах (None — неизвестен)."""
+        return None
 
 class BybitAPI(ExchangeAPI):
     def __init__(self):
@@ -101,6 +124,16 @@ class BybitAPI(ExchangeAPI):
                     return rate, next_time
         except Exception: pass
         return None, None
+
+    async def fetch_funding_interval_hours(self, session, symbol):
+        url = f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={symbol}USDT"
+        try:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    return float(data["result"]["list"][0]["fundingIntervalHour"])
+        except Exception: pass
+        return None
 
 class BinanceAPI(ExchangeAPI):
     def __init__(self):
@@ -177,6 +210,10 @@ class BinanceAPI(ExchangeAPI):
         except Exception: pass
         return None, None
 
+    async def fetch_funding_interval_hours(self, session, symbol):
+        # в fundingInfo только символы с нестандартным интервалом, остальные — 8 ч
+        return await _funding_info_hours(session, "https://fapi.binance.com/fapi/v1/fundingInfo", f"{symbol}USDT")
+
 class OKXAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("okx")
@@ -250,6 +287,16 @@ class OKXAPI(ExchangeAPI):
                     return rate, next_time
         except Exception: pass
         return None, None
+
+    async def fetch_funding_interval_hours(self, session, symbol):
+        url = f"https://www.okx.com/api/v5/public/funding-rate?instId={symbol}-USDT-SWAP"
+        try:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    item = (await resp.json())["data"][0]
+                    return (int(item["nextFundingTime"]) - int(item["fundingTime"])) / 3_600_000
+        except Exception: pass
+        return None
 
 class BitgetAPI(ExchangeAPI):
     def __init__(self):
@@ -333,6 +380,16 @@ class BitgetAPI(ExchangeAPI):
         except Exception: pass
         return None, None
 
+    async def fetch_funding_interval_hours(self, session, symbol):
+        url = f"https://api.bitget.com/api/v2/mix/market/current-fund-rate?symbol={symbol}USDT&productType=USDT-FUTURES"
+        try:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    return float(data["data"][0]["fundingRateInterval"])
+        except Exception: pass
+        return None
+
 class BingXAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("bingx")
@@ -410,6 +467,16 @@ class BingXAPI(ExchangeAPI):
         except Exception: pass
         return None, None
 
+    async def fetch_funding_interval_hours(self, session, symbol):
+        url = f"https://open-api.bingx.com/openApi/swap/v2/quote/premiumIndex?symbol={symbol}-USDT"
+        try:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    return float(data["data"]["fundingIntervalHours"])
+        except Exception: pass
+        return None
+
 class GateAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("gate")
@@ -465,6 +532,15 @@ class GateAPI(ExchangeAPI):
                     return rate, next_time
         except Exception: pass
         return None, None
+
+    async def fetch_funding_interval_hours(self, session, symbol):
+        url = f"https://api.gateio.ws/api/v4/futures/usdt/contracts/{symbol}_USDT"
+        try:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    return float((await resp.json())["funding_interval"]) / 3600
+        except Exception: pass
+        return None
 
 class HyperliquidAPI(ExchangeAPI):
     def __init__(self):
@@ -548,6 +624,9 @@ class HyperliquidAPI(ExchangeAPI):
         except Exception: pass
         return None, None
 
+    async def fetch_funding_interval_hours(self, session, symbol):
+        return 1.0  # Hyperliquid — фандинг каждый час
+
 class AsterdexAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("asterdex")
@@ -601,6 +680,9 @@ class AsterdexAPI(ExchangeAPI):
                     return rate, next_time
         except Exception: pass
         return None, None
+
+    async def fetch_funding_interval_hours(self, session, symbol):
+        return await _funding_info_hours(session, "https://fapi.asterdex.com/fapi/v1/fundingInfo", f"{symbol}USDT")
 
 
 def get_exchange_api(name: str) -> ExchangeAPI:
