@@ -10,11 +10,13 @@
 Антиспам: пробой подтверждается confirm_checks проходами подряд; по токену — один алерт,
 повтор только если разница выросла на escalation_ratio; закрытие (тихо) — когда разница
 ушла ниже порогов с запасом rearm_ratio. Все новые сигналы прохода — одним сообщением.
-Открытые сигналы хранятся в MongoDB (база earn_tracker, коллекция state) и фиксируются
+Открытые сигналы хранятся в MongoDB (база earn_tracker, коллекция earn_tracker_state) и фиксируются
 только после реальной доставки в Telegram.
 
-Настройки — необязательный документ {_id: "settings"} в earn_tracker.config,
-отсутствующие поля берутся из DEFAULT_SETTINGS. Ключи бирж не нужны: только публичные эндпоинты.
+Настройки — документ {_id: "settings"} в earn_tracker.earn_tracker_collection (имена — из env
+MONGO_DB_NAME_EARN_TRACKER / MONGO_COLLECTION_NAME_EARN_TRACKER), перечитываются каждый проход.
+Если документа или поля нет — берутся DEFAULT_SETTINGS и в чат уходит одно тихое предупреждение.
+Ключи бирж не нужны: только публичные эндпоинты.
 """
 import os
 import time
@@ -37,22 +39,31 @@ MONGO_URI = os.getenv("MONGO_URI")
 BOT_TOKEN = os.getenv("TELEGRAM_TRACKER_BOT_TOKEN", "")
 CHAT_IDS = [c.strip() for c in os.getenv("TELEGRAM_TRACKER_CHAT_IDS", "").split(",") if c.strip()]
 
-DB_NAME = "earn_tracker"
-CONFIG_COLLECTION = "config"
+DB_NAME = os.getenv("MONGO_DB_NAME_EARN_TRACKER") or "earn_tracker"
+CONFIG_COLLECTION = os.getenv("MONGO_COLLECTION_NAME_EARN_TRACKER") or "earn_tracker_collection"
 CONFIG_ID = "settings"
-STATE_COLLECTION = "state"
+STATE_COLLECTION = "earn_tracker_state"
+LEGACY_STATE_COLLECTION = "state"   # старое имя: при первом старте сигналы переносятся оттуда
 
+# Значения на случай, если документа/поля в MongoDB нет (бот тогда тихо предупреждает в чат).
 DEFAULT_SETTINGS = {
     "global_tracking": True,
     "exchanges": ["Binance", "Bybit", "OKX"],
+    "check_interval_sec": 300,
+    "exclude_tokens": [],         # тикеры, которые не сравниваем
     "min_diff_pp": 30.0,          # разница лучшей и худшей ставки, п.п.
     "min_ratio": 3.0,             # лучшая ставка во столько раз выше худшей
     "min_best_apr": 20.0,         # лучшая ставка не ниже, % годовых
-    "check_interval_sec": 300,
     "confirm_checks": 2,          # проходов подряд для подтверждения пробоя/закрытия
     "rearm_ratio": 0.2,           # закрытие — когда ниже любого порога на 20%
     "escalation_ratio": 0.3,      # повтор — когда разница выросла на 30% от последнего алерта
     "outage_alert_checks": 6,     # биржа не отвечает столько проходов подряд — тихое предупреждение
+}
+# В документе MongoDB часть полей вложена в группы: {"signal": {...}, "antispam": {...}}
+SETTINGS_GROUPS = {
+    "min_diff_pp": "signal", "min_ratio": "signal", "min_best_apr": "signal",
+    "confirm_checks": "antispam", "rearm_ratio": "antispam",
+    "escalation_ratio": "antispam", "outage_alert_checks": "antispam",
 }
 MIN_INTERVAL_SEC = 60
 TG_CHUNK_LIMIT = 3800             # лимит Telegram 4096 символов, оставляем запас
@@ -174,25 +185,61 @@ FETCHERS: Dict[str, Callable[[], Awaitable[Dict[str, Rate]]]] = {
 
 # ---------- Настройки и состояние ----------
 
-def merge_settings(doc: Optional[dict]) -> dict:
-    settings = dict(DEFAULT_SETTINGS)
-    for key, value in (doc or {}).items():
-        if key not in DEFAULT_SETTINGS:
+def default_settings() -> dict:
+    return {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULT_SETTINGS.items()}
+
+
+def default_settings_doc() -> dict:
+    """Документ настроек для MongoDB со значениями по умолчанию (поля сгруппированы)."""
+    doc = {"_id": CONFIG_ID}
+    for key, value in default_settings().items():
+        group = SETTINGS_GROUPS.get(key)
+        if group:
+            doc.setdefault(group, {})[key] = value
+        else:
+            doc[key] = value
+    return doc
+
+
+def _convert(key: str, value):
+    default = DEFAULT_SETTINGS[key]
+    if isinstance(default, bool):
+        if not isinstance(value, bool):
+            raise ValueError
+        return value
+    if isinstance(default, (int, float)):
+        if isinstance(value, bool):
+            raise ValueError
+        return int(value) if isinstance(default, int) else float(value)
+    if not isinstance(value, list):
+        raise ValueError
+    if key == "exchanges":
+        canon = {name.lower(): name for name in FETCHERS}
+        if any(str(v).lower() not in canon for v in value):
+            raise ValueError
+        return [canon[str(v).lower()] for v in value]
+    return [str(v).strip().upper() for v in value if str(v).strip()]
+
+
+def merge_settings(doc: Optional[dict]) -> Tuple[dict, List[str]]:
+    """Настройки из документа MongoDB. Возвращает (настройки, список проблем).
+    Отсутствующие и некорректные поля берутся из DEFAULT_SETTINGS и попадают в проблемы."""
+    settings = default_settings()
+    if not doc:
+        return settings, ["документ настроек не найден — всё по умолчанию"]
+    problems = []
+    for key in DEFAULT_SETTINGS:
+        group = SETTINGS_GROUPS.get(key)
+        source = doc.get(group) if group else doc
+        path = f"{group}.{key}" if group else key
+        if not isinstance(source, dict) or key not in source:
+            problems.append(f"нет поля {path}")
             continue
-        default = DEFAULT_SETTINGS[key]
         try:
-            if isinstance(default, bool):
-                settings[key] = bool(value)
-            elif isinstance(default, int):
-                settings[key] = int(value)
-            elif isinstance(default, float):
-                settings[key] = float(value)
-            elif isinstance(default, list):
-                canon = {name.lower(): name for name in FETCHERS}
-                settings[key] = [canon[str(v).lower()] for v in value if str(v).lower() in canon]
+            settings[key] = _convert(key, source[key])
         except (TypeError, ValueError):
-            logger.warning(f"Некорректное значение {key}={value!r} в конфиге — беру значение по умолчанию")
-    return settings
+            problems.append(f"некорректное значение {path} = {source[key]!r}")
+    return settings, problems
 
 
 _mongo_client: Optional[MongoClient] = None
@@ -206,14 +253,28 @@ def _db():
     return _mongo_client[DB_NAME]
 
 
-async def load_settings() -> dict:
+async def load_settings() -> Tuple[dict, List[str]]:
     doc = await asyncio.to_thread(lambda: _db()[CONFIG_COLLECTION].find_one({"_id": CONFIG_ID}))
     return merge_settings(doc)
 
 
+def _load_state_docs() -> List[dict]:
+    db = _db()
+    docs = list(db[STATE_COLLECTION].find({}))
+    if not docs and LEGACY_STATE_COLLECTION in db.list_collection_names():
+        # одноразовый перенос из старой коллекции state, чтобы после переименования не было повторных алертов
+        legacy = list(db[LEGACY_STATE_COLLECTION].find({}))
+        if legacy:
+            db[STATE_COLLECTION].insert_many(legacy)
+            logger.info(f"Earn tracker: перенесено {len(legacy)} сигналов из {LEGACY_STATE_COLLECTION} в {STATE_COLLECTION}")
+        db.drop_collection(LEGACY_STATE_COLLECTION)
+        docs = legacy
+    return docs
+
+
 class MongoStateStore:
     async def load_all(self) -> Dict[str, dict]:
-        docs = await asyncio.to_thread(lambda: list(_db()[STATE_COLLECTION].find({})))
+        docs = await asyncio.to_thread(_load_state_docs)
         return {d.pop("_id"): d for d in docs}
 
     async def save(self, token: str, doc: dict):
@@ -331,6 +392,25 @@ class EarnTracker:
         self.esc_streak: Dict[str, int] = {}
         self.fail_streak: Dict[str, int] = {}
         self.outage_reported: Set[str] = set()
+        self.config_problems_reported: Optional[Tuple[str, ...]] = None
+
+    async def report_config_problems(self, problems: List[str]):
+        """Один тихий алерт на каждый новый набор проблем с настройками; исправили — сбрасываем."""
+        key = tuple(problems)
+        if not problems:
+            if self.config_problems_reported:
+                logger.info("Earn tracker: настройки в MongoDB снова в порядке")
+            self.config_problems_reported = None
+            return
+        if key == self.config_problems_reported:
+            return
+        logger.warning(f"Earn tracker: проблемы с настройками: {'; '.join(problems)}")
+        text = (f"⚠️ <b>Earn tracker: проблемы с настройками</b> "
+                f"({html.escape(DB_NAME)}.{html.escape(CONFIG_COLLECTION)}, _id \"{CONFIG_ID}\")\n"
+                + "\n".join(f"• {html.escape(p)}" for p in problems)
+                + "\n\nДля этих полей использую значения по умолчанию.")
+        if await self.send(text, True):
+            self.config_problems_reported = key
 
     async def load_state(self):
         self.incidents = await self.store.load_all()
@@ -359,10 +439,21 @@ class EarnTracker:
             logger.warning("Earn tracker: ставки есть меньше чем с двух бирж — проход пропущен")
             return
 
+        excluded = {str(t).upper() for t in st["exclude_tokens"]}
+        for token in [t for t in self.incidents if t.upper() in excluded]:
+            # токен убрали из сравнения — закрываем молча
+            self.incidents.pop(token, None)
+            self.close_streak.pop(token, None)
+            self.esc_streak.pop(token, None)
+            try:
+                await self.store.delete(token)
+            except Exception as e:
+                logger.error(f"Earn tracker: не удалось удалить состояние {token}: {e}")
+
         confirm = max(1, st["confirm_checks"])
         opened, escalated, closed = [], [], []
         tokens = set(self.incidents).union(*(d.keys() for d in data.values()))
-        for token in sorted(tokens):
+        for token in sorted(t for t in tokens if t.upper() not in excluded):
             s = make_snapshot({ex: d[token] for ex, d in data.items() if token in d})
             inc = self.incidents.get(token)
 
@@ -478,13 +569,15 @@ async def run_earn_tracker():
             logger.error(f"Earn tracker: MongoDB недоступна, повтор через 60 с: {e}")
             await asyncio.sleep(60)
 
-    settings = dict(DEFAULT_SETTINGS)
+    settings = default_settings()
     logger.info("Earn tracker запущен")
     while True:
         started = time.monotonic()
         try:
-            settings = await load_settings()
+            settings, problems = await load_settings()
+            await tracker.report_config_problems(problems)
         except Exception as e:
+            # MongoDB недоступна — это не проблема настроек, работаем на последних прочитанных
             logger.warning(f"Earn tracker: конфиг из MongoDB не прочитан, беру прошлые настройки: {e}")
         try:
             await tracker.run_pass(settings)
