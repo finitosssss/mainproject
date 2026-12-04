@@ -21,7 +21,8 @@ def generate_yaml(template_path, env_path, output_path, acr_password):
         "VOLUME_TRACKER_TOKEN", "VOLUME_TRACKER_CHAT_IDS", "VOLUME_TRACKER_ADMIN_IDS",
         "FUNDING_BOT_TOKEN", "TELEGRAM_CHAT_ID",
         "TELEGRAM_TRACKER_BOT_TOKEN", "TELEGRAM_TRACKER_CHAT_IDS",
-        "EARN_TRACKER_BOT_TOKEN", "EARN_TRACKER_CHAT_IDS"
+        "EARN_TRACKER_BOT_TOKEN", "EARN_TRACKER_CHAT_IDS",
+        "SUPPORT_BOT_TOKEN", "SUPPORT_BOT_CHAT_IDS", "ANTHROPIC_API_KEY"
     ]
     
     final_env = []

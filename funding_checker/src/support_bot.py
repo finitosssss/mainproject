@@ -1,0 +1,560 @@
+"""Support bot — наблюдения по запросу владельца: постоянные и «до даты», список задач, уведомления.
+
+Типы наблюдений — библиотека WATCHERS (проверки делает код, без ИИ):
+  bybit_token_splash — новые кампании Bybit Token Splash;
+  okx_flash_earn     — новые кампании OKX Flash Earn (торговые, в т.ч. фьючерсные, и стейкинг-проекты).
+Источники — публичные внутренние API страниц бирж (без ключей); если источник перестал отвечать,
+бот один раз предупреждает и сообщает, когда он снова заработал.
+
+Задача: id, тип, понятное название, постоянная или с датой окончания (expires_at — по наступлении бот
+присылает «задача завершена» и удаляет её полностью), интервал проверки, пауза, состояние (что уже видели).
+Первый проход — отправная точка: бот один раз тихо присылает, что активно сейчас, дальше — только новое.
+
+Команды (только владелец — SUPPORT_BOT_CHAT_IDS): /tasks, /add, /help. Свободный текст пока сохраняется
+в коллекцию requests — позже его будет разбирать Claude (нужен ANTHROPIC_API_KEY).
+MongoDB: база support_bot — tasks (задачи), requests (запросы свободным текстом), settings.
+"""
+import os
+import html
+import time
+import asyncio
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Awaitable, Callable, Dict, List, Optional, Set
+from zoneinfo import ZoneInfo
+
+from dotenv import load_dotenv
+from pymongo import MongoClient
+
+from utils.http import SessionManager
+from utils.logger import setup_logger
+from utils.telegram import _mask
+from utils.tg_bot import BotApi, kb, rows
+
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../.env'))
+logger = setup_logger("support_bot")
+
+BOT_TOKEN = os.getenv("SUPPORT_BOT_TOKEN", "")
+CHAT_IDS = [c.strip() for c in os.getenv("SUPPORT_BOT_CHAT_IDS", "").split(",") if c.strip()]
+MONGO_URI = os.getenv("MONGO_URI")
+DB_NAME = "support_bot"
+
+LOOP_SEC = 20
+ERROR_ALERT_STREAK = 3          # подряд неудачных проверок — тихое «источник не отвечает»
+SEEN_LIMIT = 500
+KYIV = ZoneInfo("Europe/Kyiv")
+HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                              "(KHTML, like Gecko) Chrome/124 Safari/537.36"}
+
+
+def now_ts() -> float:
+    return time.time()
+
+
+def fmt_num(x) -> str:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return str(x)
+    return f"{v:,.0f}".replace(",", " ") if v >= 100 else f"{v:g}"
+
+
+def fmt_dt(ms) -> str:
+    try:
+        ms = int(ms)
+    except (TypeError, ValueError):
+        return "—"
+    if ms <= 0:
+        return "—"
+    return datetime.fromtimestamp(ms / 1000, KYIV).strftime("%d.%m %H:%M")
+
+
+async def get_json(url: str, params: Optional[dict] = None):
+    session = await SessionManager.get_session()
+    async with session.get(url, params=params, headers=HTTP_HEADERS) as resp:
+        if resp.status in (403, 418, 429):
+            raise RuntimeError(f"доступ ограничен (HTTP {resp.status})")
+        if resp.status != 200:
+            raise RuntimeError(f"HTTP {resp.status}")
+        return await resp.json(content_type=None)
+
+
+# ---------------------------------------------------------------- библиотека наблюдений
+
+@dataclass
+class Item:
+    key: str            # уникальный ключ кампании — по нему понимаем «новое»
+    data: dict
+
+
+class Watcher:
+    type: str = ""
+    title: str = ""            # название задачи в списке
+    about: str = ""            # что именно отслеживается — для каталога /add
+    interval_sec: int = 300
+
+    async def fetch(self, params: dict) -> List[Item]:
+        raise NotImplementedError
+
+    async def render_new(self, item: Item) -> str:
+        raise NotImplementedError
+
+    def render_short(self, item: Item) -> str:
+        raise NotImplementedError
+
+
+class BybitTokenSplash(Watcher):
+    type = "bybit_token_splash"
+    title = "Bybit · новые Token Splash"
+    about = "новые кампании Token Splash на Bybit"
+    URL = "https://api2.bybit.com/spot/api/deposit-activity/v2/project/ongoing/projectList"
+
+    async def fetch(self, params: dict) -> List[Item]:
+        data = await get_json(self.URL)
+        if not isinstance(data, dict) or data.get("ret_code") != 0:
+            raise RuntimeError(f"ответ Bybit: ret_code={data.get('ret_code') if isinstance(data, dict) else '?'}")
+        return [Item(str(p["code"]), p) for p in (data.get("result") or []) if isinstance(p, dict) and p.get("code")]
+
+    @staticmethod
+    def _pool(p: dict) -> str:
+        parts = []
+        if p.get("totalPrizePool"):
+            parts.append(f"{fmt_num(p['totalPrizePool'])} {p.get('prizeToken') or p.get('token') or ''}".strip())
+        if p.get("prizePool") and p.get("awardToken"):
+            parts.append(f"{fmt_num(p['prizePool'])} {p['awardToken']}")
+        return " + ".join(parts) or "—"
+
+    async def render_new(self, item: Item) -> str:
+        p = item.data
+        token = html.escape(str(p.get("token") or "?"))
+        lines = [f"🆕 <b>Bybit Token Splash: {token}</b>"]
+        if p.get("tokenFullName") and p["tokenFullName"] != p.get("token"):
+            lines[0] += f" ({html.escape(str(p['tokenFullName']))})"
+        lines.append(f"💰 Пул: {html.escape(self._pool(p))}")
+        if p.get("tokenList"):
+            lines.append(f"🪙 Активы: {html.escape(', '.join(map(str, p['tokenList'])))}")
+        if p.get("applyEnd"):
+            lines.append(f"⏳ Регистрация до {fmt_dt(p['applyEnd'])} (Киев)")
+        if p.get("participants") is not None:
+            lines.append(f"👥 Участников: {fmt_num(p['participants'])}")
+        lines.append(f"🔗 https://www.bybit.com/en/trade/spot/token-splash/detail?code={html.escape(item.key)}")
+        return "\n".join(lines)
+
+    def render_short(self, item: Item) -> str:
+        p = item.data
+        end = f", регистрация до {fmt_dt(p['applyEnd'])}" if p.get("applyEnd") else ""
+        return f"• <b>{html.escape(str(p.get('token') or '?'))}</b> — пул {html.escape(self._pool(p))}{end}"
+
+
+class OkxFlashEarn(Watcher):
+    type = "okx_flash_earn"
+    title = "OKX · новые Flash Earn"
+    about = "новые кампании OKX Flash Earn: торговые (в т.ч. фьючерсные) и стейкинг-проекты"
+    TRADE_URL = "https://www.okx.com/priapi/v5/rubik/flash-earn-trade/public/list"
+    TRADE_DETAIL_URL = "https://www.okx.com/priapi/v5/rubik/flash-earn-trade/public/detail/{}"
+    STAKE_URL = "https://www.okx.com/priapi/v3/stake-earn/projects"
+    PAGE = "https://www.okx.com/ru/flash-earn"
+    SECTION = {"PERP": "фьючерсы", "SPOT": "спот"}
+
+    async def fetch(self, params: dict) -> List[Item]:
+        items: List[Item] = []
+        trade = await get_json(self.TRADE_URL, {"status": "ALL", "page": 1, "pageSize": 50})
+        if not isinstance(trade, dict) or str(trade.get("code")) != "0":
+            raise RuntimeError(f"ответ OKX (trade): code={trade.get('code') if isinstance(trade, dict) else '?'}")
+        for a in (trade.get("data") or {}).get("items") or []:
+            if a.get("status") in ("LIVE", "UPCOMING") and a.get("activityId"):
+                items.append(Item(f"trade:{a['activityId']}", {**a, "_kind": "trade"}))
+        stake = await get_json(self.STAKE_URL)
+        if not isinstance(stake, dict) or stake.get("code") not in (0, "0"):
+            raise RuntimeError(f"ответ OKX (stake): code={stake.get('code') if isinstance(stake, dict) else '?'}")
+        for bucket in ("ongoingProjects", "upcomingProjects"):
+            for p in (stake.get("data") or {}).get(bucket) or []:
+                if p.get("projectId") is not None:
+                    items.append(Item(f"stake:{p['projectId']}", {**p, "_kind": "stake", "_bucket": bucket}))
+        return items
+
+    @staticmethod
+    def _pairs(a: dict) -> str:
+        return ", ".join(p.get("instName", "?") for p in a.get("relatedPairs") or []) or "все пары"
+
+    @staticmethod
+    def _rewards(p: dict) -> str:
+        return " + ".join(f"{fmt_num(r.get('totalRewardAmount'))} {r.get('currencyName', '')}".strip()
+                          for r in p.get("rewardDetails") or []) or "—"
+
+    async def render_new(self, item: Item) -> str:
+        a = item.data
+        if a["_kind"] == "trade":
+            link = self.PAGE
+            try:       # короткая ссылка на кампанию есть только в детальной карточке
+                detail = await get_json(self.TRADE_DETAIL_URL.format(a["activityId"]))
+                link = ((detail or {}).get("data") or {}).get("shortLink") or link
+            except Exception as e:
+                logger.warning(f"OKX Flash Earn: детали {a['activityId']} не получены: {e}")
+            section = self.SECTION.get(a.get("tradexSection"), a.get("tradexSection") or "")
+            soon = " · ⏳ скоро старт" if a.get("status") == "UPCOMING" else ""
+            return "\n".join([
+                f"🆕 <b>OKX Flash Earn: {html.escape(self._pairs(a))}</b>" + (f" ({section})" if section else "") + soon,
+                f"💰 Пул: {fmt_num(a.get('prizePoolTotal'))} {html.escape(str(a.get('prizePoolCurrency') or ''))}",
+                f"📅 {fmt_dt(a.get('startTime'))} → {fmt_dt(a.get('endTime'))} (Киев)",
+                f"👥 Участников: {fmt_num(a.get('enrolledCount'))}",
+                f"🔗 {html.escape(link)}"])
+        soon = " · ⏳ скоро старт" if a.get("_bucket") == "upcomingProjects" else ""
+        lines = [f"🆕 <b>OKX Flash Earn (стейкинг): {html.escape(self._rewards(a))}</b>{soon}"]
+        if a.get("startTime"):
+            lines.append(f"📅 {fmt_dt(a.get('startTime'))} → {fmt_dt(a.get('endTime'))} (Киев)")
+        elif a.get("endTime"):
+            lines.append(f"📅 до {fmt_dt(a.get('endTime'))} (Киев)")
+        lines.append(f"🔗 {self.PAGE}")
+        return "\n".join(lines)
+
+    def render_short(self, item: Item) -> str:
+        a = item.data
+        if a["_kind"] == "trade":
+            section = self.SECTION.get(a.get("tradexSection"), "")
+            return (f"• <b>{html.escape(self._pairs(a))}</b>" + (f" ({section})" if section else "")
+                    + f" — пул {fmt_num(a.get('prizePoolTotal'))} {html.escape(str(a.get('prizePoolCurrency') or ''))}"
+                    + f", до {fmt_dt(a.get('endTime'))}")
+        return f"• стейкинг: <b>{html.escape(self._rewards(a))}</b>, до {fmt_dt(a.get('endTime'))}"
+
+
+WATCHERS: Dict[str, Watcher] = {w.type: w for w in (BybitTokenSplash(), OkxFlashEarn())}
+DEFAULT_TASKS = ["bybit_token_splash", "okx_flash_earn"]      # создаются один раз при первом запуске
+
+
+# ---------------------------------------------------------------- MongoDB
+
+_mongo_client: Optional[MongoClient] = None
+
+
+def _db():
+    global _mongo_client
+    if _mongo_client is None:
+        _mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000, socketTimeoutMS=10000)
+    return _mongo_client[DB_NAME]
+
+
+class SupportStore:
+    async def load_tasks(self) -> List[dict]:
+        return await asyncio.to_thread(lambda: list(_db()["tasks"].find({})))
+
+    async def get_task(self, task_id: str) -> Optional[dict]:
+        return await asyncio.to_thread(lambda: _db()["tasks"].find_one({"_id": task_id}))
+
+    async def save_task(self, task: dict):
+        await asyncio.to_thread(lambda: _db()["tasks"].replace_one({"_id": task["_id"]}, task, upsert=True))
+
+    async def update_task(self, task_id: str, fields: dict):
+        await asyncio.to_thread(lambda: _db()["tasks"].update_one({"_id": task_id}, {"$set": fields}))
+
+    async def delete_task(self, task_id: str) -> bool:
+        res = await asyncio.to_thread(lambda: _db()["tasks"].delete_one({"_id": task_id}))
+        return res.deleted_count > 0
+
+    async def get_flag(self, name: str) -> bool:
+        doc = await asyncio.to_thread(lambda: _db()["settings"].find_one({"_id": "flags"})) or {}
+        return bool(doc.get(name))
+
+    async def set_flag(self, name: str):
+        await asyncio.to_thread(lambda: _db()["settings"].update_one({"_id": "flags"}, {"$set": {name: True}}, upsert=True))
+
+    async def save_request(self, text: str):
+        await asyncio.to_thread(lambda: _db()["requests"].insert_one({"text": text, "created_at": datetime.now(timezone.utc)}))
+
+
+def new_task(watcher: Watcher, task_id: Optional[str] = None, name: Optional[str] = None,
+             params: Optional[dict] = None, expires_at: Optional[float] = None) -> dict:
+    return {"_id": task_id or watcher.type, "type": watcher.type, "name": name or watcher.title,
+            "params": params or {}, "interval_sec": watcher.interval_sec, "paused": False,
+            "expires_at": expires_at, "created_at": now_ts(),
+            "state": {"initialized": False, "seen": []}, "last_check": 0, "last_error": None, "error_streak": 0}
+
+
+# ---------------------------------------------------------------- движок
+
+class SupportEngine:
+    def __init__(self, store, send: Callable[[str, bool], Awaitable[bool]], watchers: Dict[str, Watcher] = WATCHERS,
+                 clock: Callable[[], float] = now_ts):
+        self.store = store
+        self.send = send
+        self.watchers = watchers
+        self.clock = clock
+        self._lock = asyncio.Lock()
+
+    async def seed_defaults(self):
+        """Наблюдения по умолчанию создаются один раз — если владелец их удалит, после рестарта не вернутся."""
+        if await self.store.get_flag("defaults_seeded"):
+            return
+        existing = {t["_id"] for t in await self.store.load_tasks()}
+        for wtype in DEFAULT_TASKS:
+            if wtype not in existing:
+                await self.store.save_task(new_task(self.watchers[wtype]))
+        await self.store.set_flag("defaults_seeded")
+
+    async def tick(self):
+        async with self._lock:
+            for task in await self.store.load_tasks():
+                try:
+                    await self._tick_task(task)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.exception(f"Support bot: ошибка задачи {task.get('_id')}: {e}")
+
+    async def _tick_task(self, task: dict):
+        now = self.clock()
+        if task.get("expires_at") and now >= float(task["expires_at"]):
+            await self.send(f"⏳ <b>{html.escape(task['name'])}</b> — срок вышел, задача завершена и удалена.", True)
+            await self.store.delete_task(task["_id"])
+            return
+        if task.get("paused") or now - float(task.get("last_check") or 0) < int(task.get("interval_sec") or 300):
+            return
+        await self.run_check(task)
+
+    async def run_check(self, task: dict):
+        watcher = self.watchers.get(task["type"])
+        if not watcher:
+            return
+        state = task.setdefault("state", {"initialized": False, "seen": []})
+        try:
+            items = await watcher.fetch(task.get("params") or {})
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            streak = int(task.get("error_streak") or 0) + 1
+            fields = {"last_check": self.clock(), "last_error": str(e)[:300], "error_streak": streak}
+            logger.warning(f"Support bot: {task['_id']}: источник не ответил ({streak}): {e}")
+            if streak == ERROR_ALERT_STREAK:
+                await self.send(f"⚠️ <b>{html.escape(task['name'])}</b>: источник не отвечает уже {streak} проверки подряд "
+                                f"({html.escape(str(e)[:150])}). Слежу дальше, сообщу, когда заработает.", True)
+            await self.store.update_task(task["_id"], fields)
+            return
+        if int(task.get("error_streak") or 0) >= ERROR_ALERT_STREAK:
+            await self.send(f"✅ <b>{html.escape(task['name'])}</b>: источник снова отвечает", True)
+
+        seen: List[str] = list(state.get("seen") or [])
+        seen_set = set(seen)
+        if not state.get("initialized"):
+            # отправная точка: тихо сообщаем, что активно сейчас, дальше — только новое
+            listing = "\n".join(watcher.render_short(i) for i in items) or "сейчас ничего не идёт"
+            await self.send(f"👀 Слежу: <b>{html.escape(task['name'])}</b>\nСейчас активно:\n{listing}", True)
+            seen = [i.key for i in items]
+            state.update(initialized=True)
+        else:
+            for item in items:
+                if item.key in seen_set:
+                    continue
+                if await self.send(await watcher.render_new(item), False):
+                    seen.append(item.key)
+                    seen_set.add(item.key)
+                else:
+                    logger.error(f"Support bot: уведомление {item.key} не доставлено — повторю на следующей проверке")
+        state["seen"] = seen[-SEEN_LIMIT:]
+        await self.store.update_task(task["_id"], {"state": state, "last_check": self.clock(),
+                                                   "last_error": None, "error_streak": 0})
+
+
+# ---------------------------------------------------------------- бот
+
+CMD_ALIASES = {"tasks": "tasks", "задачи": "tasks", "list": "tasks", "add": "add", "добавить": "add",
+               "help": "help", "start": "help", "помощь": "help"}
+BOT_COMMANDS = [
+    {"command": "tasks", "description": "Активные наблюдения"},
+    {"command": "add", "description": "Добавить наблюдение из каталога"},
+    {"command": "help", "description": "Справка"},
+]
+USAGE = ("<b>Наблюдения</b>\n"
+         "/tasks — список: 🔁 постоянные и ⏳ до даты; по нажатию — пауза, проверить сейчас, удалить\n"
+         "/add — добавить наблюдение из каталога\n\n"
+         "Свободным текстом («следи за …») — скоро: запрос разберёт ИИ и предложит задачу. "
+         "Пока такие сообщения сохраняю, чтобы ничего не потерять.")
+
+
+class SupportBot:
+    def __init__(self, api, store, engine: SupportEngine, admins: Set[str]):
+        self.api = api
+        self.store = store
+        self.engine = engine
+        self.admins = {str(a) for a in admins}
+
+    async def screen_tasks(self):
+        tasks = sorted(await self.store.load_tasks(), key=lambda t: (bool(t.get("expires_at")), t.get("name", "")))
+        if not tasks:
+            return "Наблюдений нет. Добавьте: /add", kb([[("➕ Добавить", "A")]])
+        lines, buttons = ["📋 <b>Наблюдения</b>"], []
+        perm = [t for t in tasks if not t.get("expires_at")]
+        temp = [t for t in tasks if t.get("expires_at")]
+        for title, group in (("🔁 Постоянные", perm), ("⏳ До даты", temp)):
+            if not group:
+                continue
+            lines += ["", title]
+            for t in group:
+                icon = "⏸" if t.get("paused") else ("⚠️" if int(t.get("error_streak") or 0) >= ERROR_ALERT_STREAK else "✅")
+                until = f" · до {datetime.fromtimestamp(float(t['expires_at']), KYIV).strftime('%d.%m')}" if t.get("expires_at") else ""
+                lines.append(f"   {icon} {html.escape(t['name'])}{until}")
+                buttons.append((f"{icon} {t['name']}", f"tm|{t['_id']}"))
+        lines.append("\n<i>Нажмите на наблюдение: пауза, проверить сейчас, удалить.</i>")
+        return "\n".join(lines), kb(rows(buttons, 1) + [[("➕ Добавить", "A")]])
+
+    async def screen_task(self, task_id: str):
+        t = await self.store.get_task(task_id)
+        back = [("← К списку", "L")]
+        if not t:
+            return "Наблюдения уже нет", kb([back])
+        last = (datetime.fromtimestamp(float(t["last_check"]), KYIV).strftime("%d.%m %H:%M")
+                if t.get("last_check") else "ещё не было")
+        status = "⏸ на паузе" if t.get("paused") else "✅ работает"
+        if int(t.get("error_streak") or 0) >= ERROR_ALERT_STREAK:
+            status = f"⚠️ источник не отвечает: {html.escape(str(t.get('last_error') or ''))[:150]}"
+        kind = (f"⏳ до {datetime.fromtimestamp(float(t['expires_at']), KYIV).strftime('%d.%m %H:%M')} (потом удалю сам)"
+                if t.get("expires_at") else "🔁 постоянное")
+        text = (f"<b>{html.escape(t['name'])}</b>\n{kind}\nСтатус: {status}\n"
+                f"Проверка раз в {int(t.get('interval_sec') or 300) // 60} мин · последняя: {last}")
+        return text, kb([[("▶️ Включить" if t.get("paused") else "⏸ Пауза", f"tp|{task_id}"),
+                          ("📊 Сейчас", f"tn|{task_id}"), ("🗑 Удалить", f"td|{task_id}")], back])
+
+    async def screen_now(self, task_id: str):
+        t = await self.store.get_task(task_id)
+        if not t or t["type"] not in self.engine.watchers:
+            return "Наблюдения уже нет", kb([[("← К списку", "L")]])
+        watcher = self.engine.watchers[t["type"]]
+        try:
+            items = await watcher.fetch(t.get("params") or {})
+        except Exception as e:
+            return f"⚠️ Источник не ответил: {html.escape(str(e)[:200])}", kb([[("← Назад", f"tm|{task_id}")]])
+        listing = "\n".join(watcher.render_short(i) for i in items) or "сейчас ничего не идёт"
+        return f"📊 <b>{html.escape(t['name'])}</b> — сейчас активно:\n{listing}", kb([[("← Назад", f"tm|{task_id}")]])
+
+    async def screen_catalog(self):
+        have = {t["type"] for t in await self.store.load_tasks()}
+        free = [w for w in self.engine.watchers.values() if w.type not in have]
+        lines = ["➕ <b>Каталог наблюдений</b>"] + [f"• <b>{html.escape(w.title)}</b> — {html.escape(w.about)}"
+                                                    for w in self.engine.watchers.values()]
+        if not free:
+            lines.append("\nВсе наблюдения из каталога уже добавлены.")
+        return "\n".join(lines), kb([[(f"➕ {w.title}", f"ad|{w.type}")] for w in free] + [[("← К списку", "L")]])
+
+    async def handle_callback(self, data: str):
+        kind, _, arg = data.partition("|")
+        if kind == "L":
+            return await self.screen_tasks()
+        if kind == "A":
+            return await self.screen_catalog()
+        if kind == "ad":
+            w = self.engine.watchers.get(arg)
+            if not w:
+                return "Кнопка устарела — откройте /add заново", None
+            if not await self.store.get_task(w.type):
+                await self.store.save_task(new_task(w))
+                await self.engine.tick()          # сразу первая проверка: пришлёт, что активно сейчас
+            return await self.screen_task(w.type)
+        t = await self.store.get_task(arg) if arg else None
+        if kind in ("tm", "tp", "tn", "td", "tD") and not t:
+            return "Наблюдения уже нет", kb([[("← К списку", "L")]])
+        if kind == "tm":
+            return await self.screen_task(arg)
+        if kind == "tp":
+            await self.store.update_task(arg, {"paused": not t.get("paused")})
+            return await self.screen_task(arg)
+        if kind == "tn":
+            return await self.screen_now(arg)
+        if kind == "td":
+            return (f"🗑 Удалить наблюдение <b>{html.escape(t['name'])}</b>?",
+                    kb([[("🗑 Да, удалить", f"tD|{arg}"), ("← Назад", f"tm|{arg}")]]))
+        if kind == "tD":
+            await self.store.delete_task(arg)
+            return f"🗑 {html.escape(t['name'])} удалено", kb([[("← К списку", "L")]])
+        return "Кнопка устарела — откройте /tasks заново", None
+
+    async def handle_text(self, text: str):
+        word = text.strip().split()[0].lstrip("/").split("@")[0].lower() if text.strip().startswith("/") else ""
+        cmd = CMD_ALIASES.get(word)
+        if cmd == "tasks":
+            return await self.screen_tasks()
+        if cmd == "add":
+            return await self.screen_catalog()
+        if cmd == "help" or text.strip().startswith("/"):
+            return USAGE, None
+        await self.store.save_request(text.strip())
+        return ("📝 Запрос сохранил. Свободные запросы («следи за …») заработают, когда подключим ИИ — "
+                "тогда разберу его и предложу задачу.\nСейчас доступно: /tasks, /add"), None
+
+    async def process_update(self, update: dict, started_at: float):
+        cb = update.get("callback_query")
+        msg = (cb or {}).get("message") or update.get("message") or {}
+        sender = str(((cb or update.get("message") or {}).get("from") or {}).get("id", ""))
+        chat_id = str((msg.get("chat") or {}).get("id", ""))
+        if sender not in self.admins:
+            if cb:
+                await self.api.answer(cb["id"], "Нет доступа")
+            elif (msg.get("text") or "").startswith("/"):
+                logger.warning(f"Support bot: команда от чужого пользователя {_mask(sender)} — игнорирую")
+            return
+        if cb:
+            await self.api.answer(cb["id"])
+            try:
+                screen = await self.handle_callback(cb.get("data") or "")
+            except Exception as e:
+                logger.exception(f"Support bot: ошибка кнопки: {e}")
+                screen = ("⚠️ Ошибка, попробуйте ещё раз", None)
+            await self.api.edit(chat_id, msg.get("message_id"), *screen)
+            return
+        text = msg.get("text") or ""
+        if not text or msg.get("date", 0) < started_at - 60:
+            return
+        try:
+            screen = await self.handle_text(text)
+        except Exception as e:
+            logger.exception(f"Support bot: ошибка: {e}")
+            screen = ("⚠️ Ошибка, попробуйте ещё раз", None)
+        await self.api.reply(chat_id, *screen)
+
+
+# ---------------------------------------------------------------- запуск
+
+async def engine_loop(engine: SupportEngine):
+    while True:
+        try:
+            await engine.tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.exception(f"Support bot: ошибка цикла: {e}")
+        await asyncio.sleep(LOOP_SEC)
+
+
+async def run_support_bot():
+    if not BOT_TOKEN or not CHAT_IDS:
+        logger.error("Support bot: SUPPORT_BOT_TOKEN или SUPPORT_BOT_CHAT_IDS не заданы — не запускаюсь")
+        return
+    api = BotApi(BOT_TOKEN, "Support bot")
+
+    async def send(text: str, silent: bool) -> bool:
+        ok = False
+        for chat in CHAT_IDS:
+            try:
+                await api.call("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
+                               disable_web_page_preview=True, disable_notification=silent)
+                ok = True
+            except Exception as e:
+                logger.error(f"Support bot: не доставлено в {_mask(chat)}: {api.clean(e)}")
+        return ok
+
+    store = SupportStore()
+    engine = SupportEngine(store, send)
+    while True:
+        try:
+            await engine.seed_defaults()
+            break
+        except Exception as e:
+            logger.error(f"Support bot: MongoDB недоступна, повтор через 60 с: {e}")
+            await asyncio.sleep(60)
+    bot = SupportBot(api, store, engine, set(CHAT_IDS))
+    await api.set_commands(BOT_COMMANDS)
+    started_at = time.time()
+    logger.info("Support bot запущен")
+    await asyncio.gather(engine_loop(engine), api.poll(lambda u: bot.process_update(u, started_at)))
+
+
+if __name__ == "__main__":
+    asyncio.run(run_support_bot())

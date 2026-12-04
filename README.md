@@ -30,6 +30,7 @@
 | `volume_tracker.py` + `volume_bot.py` | Аномальные минутные объёмы; по выбору для каждой пары — серии зелёных свечей и затишье. Пары и проверки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
 | `telegram_tracker.py` + `tracker_bot.py` | User-аккаунты Telegram (Telethon) слушают сообщения от заданных отправителей и пересылают алерт ботом. Аккаунты и отправители — командами бота | ✅ работает |
 | `earn_tracker.py` | Сводки утром и вечером: топ разниц ставок Simple Earn между Binance, Bybit и OKX. Позиции Earn + шорт-хедж (`/add`, биржи кнопками): алерты по чистой доходности и фандингу | ✅ работает |
+| `support_bot.py` | Бот-помощник: наблюдения по запросу (новые Bybit Token Splash, новые OKX Flash Earn), постоянные и «до даты», список задач `/tasks` | ✅ работает |
 | `funding_monitor.py` | Фандинг пробил порог (ниже минусового или выше плюсового) перед расчётом. Токены и настройки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
 
 Вспомогательные скрипты:
@@ -82,6 +83,8 @@ VOLUME_TRACKER_TOKEN=...              VOLUME_TRACKER_CHAT_IDS=-100...,-100...
 VOLUME_TRACKER_ADMIN_IDS=123...       # кто может управлять volume-ботом (Telegram ID)
 TELEGRAM_TRACKER_BOT_TOKEN=...        TELEGRAM_TRACKER_CHAT_IDS=123...,456...
 EARN_TRACKER_BOT_TOKEN=...            EARN_TRACKER_CHAT_IDS=123...
+SUPPORT_BOT_TOKEN=...                 SUPPORT_BOT_CHAT_IDS=123...
+ANTHROPIC_API_KEY=...                 # (позже) разбор свободных запросов support_bot через Claude
 FUNDING_BOT_TOKEN=...
 TELEGRAM_CHAT_ID=123...,-100...       # чаты для алертов фандинга; личные (id > 0) = кто может управлять ботом
 ```
@@ -242,6 +245,29 @@ USDC-перпы Bybit/Bitget — `BTCPERP`, остальные — `BTCUSDT`. О
 > бот предупредит в чате и будет показывать последние известные ставки.
 > Команды бот получает через `getUpdates`: локальный запуск с тем же токеном, пока работает прод, даст ошибку 409.
 
+### 🧭 Support Bot (наблюдения)
+
+Свой бот `SUPPORT_BOT_TOKEN`, уведомления и управление — только владельцу (`SUPPORT_BOT_CHAT_IDS`).
+
+```
+/tasks   — наблюдения: 🔁 постоянные и ⏳ до даты; по нажатию — ⏸ пауза, 📊 сейчас, 🗑 удалить
+/add     — добавить наблюдение из каталога
+```
+
+Каталог (проверки делает код, источники — публичные внутренние API страниц бирж, без ключей):
+- **Bybit · новые Token Splash** — `api2.bybit.com/.../deposit-activity/v2/project/ongoing/projectList`, новая кампания = новый `code`;
+- **OKX · новые Flash Earn** — торговые кампании (в т.ч. фьючерсные: `flash-earn-trade/public/list?status=ALL`, LIVE/UPCOMING) и
+  стейкинг-проекты (`stake-earn/projects`, ongoing/upcoming).
+
+Проверка раз в 5 минут. Первый проход — тихое «Слежу, сейчас активно: …», дальше уведомление со звуком только о новых
+кампаниях. Источник не отвечает 3 проверки подряд — тихое предупреждение и сообщение, когда снова заработает.
+Задача с датой окончания по наступлению срока присылает «завершена» и удаляется полностью.
+
+Свободный текст («следи за …») пока сохраняется в коллекцию `requests`; разбирать его будет Claude, когда в `.env` появится
+`ANTHROPIC_API_KEY` (оплата — баланс API на console.anthropic.com, отдельно от подписки Claude).
+
+**MongoDB** (база `support_bot`): `tasks` (задачи и что уже видели), `requests`, `settings`.
+
 ### 🟢 Funding Monitor
 
 Свой бот `FUNDING_BOT_TOKEN`, алерты — во все чаты `TELEGRAM_CHAT_ID`. Управлять может только владелец
@@ -310,6 +336,7 @@ mainproject/
     ├── src/
     │   ├── main.py          # точка входа
     │   ├── volume_tracker.py, volume_bot.py, telegram_tracker.py, tracker_bot.py, earn_tracker.py, funding_monitor.py
+    │   ├── support_bot.py
     │   ├── setup_accounts.py, test_notification.py
     │   └── utils/
     │       ├── exchanges.py     # ExchangeAPI + адаптеры бирж
