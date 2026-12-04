@@ -36,10 +36,6 @@ class ExchangeAPI:
         Returns (funding_rate_in_percent, next_funding_time_ms)."""
         raise NotImplementedError
 
-    async def fetch_ticker_price(self, session: aiohttp.ClientSession, symbol: str) -> Optional[float]:
-        """symbol — базовый токен ("BTC"). Returns last price of the USDT perpetual."""
-        raise NotImplementedError
-
 class BybitAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("bybit")
@@ -105,16 +101,6 @@ class BybitAPI(ExchangeAPI):
                     return rate, next_time
         except Exception: pass
         return None, None
-
-    async def fetch_ticker_price(self, session, symbol):
-        url = f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={symbol}USDT"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return float(data["result"]["list"][0]["lastPrice"])
-        except Exception: pass
-        return None
 
 class BinanceAPI(ExchangeAPI):
     def __init__(self):
@@ -191,16 +177,6 @@ class BinanceAPI(ExchangeAPI):
         except Exception: pass
         return None, None
 
-    async def fetch_ticker_price(self, session, symbol):
-        url = f"https://fapi.binance.com/fapi/v1/ticker/price?symbol={symbol}USDT"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return float(data["price"])
-        except Exception: pass
-        return None
-
 class OKXAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("okx")
@@ -274,16 +250,6 @@ class OKXAPI(ExchangeAPI):
                     return rate, next_time
         except Exception: pass
         return None, None
-
-    async def fetch_ticker_price(self, session, symbol):
-        url = f"https://www.okx.com/api/v5/market/ticker?instId={symbol}-USDT-SWAP"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return float(data["data"][0]["last"])
-        except Exception: pass
-        return None
 
 class BitgetAPI(ExchangeAPI):
     def __init__(self):
@@ -367,17 +333,6 @@ class BitgetAPI(ExchangeAPI):
         except Exception: pass
         return None, None
 
-    async def fetch_ticker_price(self, session, symbol):
-        url = f"https://api.bitget.com/api/v2/mix/market/ticker?symbol={symbol}USDT&productType=USDT-FUTURES"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if data.get("code") == "00000" and data.get("data"):
-                        return float(data["data"][0]["lastPr"])
-        except Exception: pass
-        return None
-
 class BingXAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("bingx")
@@ -455,17 +410,6 @@ class BingXAPI(ExchangeAPI):
         except Exception: pass
         return None, None
 
-    async def fetch_ticker_price(self, session, symbol):
-        url = f"https://open-api.bingx.com/openApi/swap/v2/quote/price?symbol={symbol}-USDT"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if data.get("code") == 0:
-                        return float(data["data"]["price"])
-        except Exception: pass
-        return None
-
 class GateAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("gate")
@@ -521,17 +465,6 @@ class GateAPI(ExchangeAPI):
                     return rate, next_time
         except Exception: pass
         return None, None
-
-    async def fetch_ticker_price(self, session, symbol):
-        url = f"https://api.gateio.ws/api/v4/futures/usdt/tickers?contract={symbol}_USDT"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if isinstance(data, list) and len(data) > 0:
-                        return float(data[0].get("last", 0))
-        except Exception: pass
-        return None
 
 class HyperliquidAPI(ExchangeAPI):
     def __init__(self):
@@ -615,21 +548,6 @@ class HyperliquidAPI(ExchangeAPI):
         except Exception: pass
         return None, None
 
-    async def fetch_ticker_price(self, session, symbol):
-        url = "https://api.hyperliquid.xyz/info"
-        payload = {"type": "metaAndAssetCtxs"}
-        try:
-            async with session.post(url, json=payload) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    meta = data[0]
-                    asset_ctxs = data[1]
-                    for i, m in enumerate(meta.get("universe", [])):
-                        if m.get("name") == symbol:
-                            return float(asset_ctxs[i].get("markPx", 0))
-        except Exception: pass
-        return None
-
 class AsterdexAPI(ExchangeAPI):
     def __init__(self):
         super().__init__("asterdex")
@@ -683,17 +601,6 @@ class AsterdexAPI(ExchangeAPI):
                     return rate, next_time
         except Exception: pass
         return None, None
-
-    async def fetch_ticker_price(self, session, symbol):
-        url = f"https://fapi.asterdex.com/fapi/v1/ticker/price?symbol={symbol}USDT"
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return float(data.get("price", 0))
-        except Exception: pass
-        return None
-
 
 
 def get_exchange_api(name: str) -> ExchangeAPI:

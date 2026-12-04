@@ -14,13 +14,14 @@ def generate_yaml(template_path, env_path, output_path, acr_password):
     # Prepare environment variables list
     # These are the ones we want to pass to the container
     env_vars = [
-        "MONGO_URI", "MONGO_DB_NAME_HEDGE_STRATEGY", "MONGO_COLLECTION_NAME_HEDGE_STRATEGY",
+        "MONGO_URI",
         "MONGO_DB_NAME_FUNDING_MONITOR", "MONGO_COLLECTION_NAME_FUNDING_MONITOR",
         "MONGO_DB_NAME_VOLUME_TRACKER", "MONGO_COLLECTION_NAME_VOLUME_TRACKER",
         "MONGO_DB_NAME_EARN_TRACKER", "MONGO_COLLECTION_NAME_EARN_TRACKER",
         "VOLUME_TRACKER_TOKEN", "VOLUME_TRACKER_CHAT_IDS",
-        "FUNDING_BOT_TOKEN", "HEDGE_BOT_TOKEN", "TELEGRAM_CHAT_ID",
-        "TELEGRAM_TRACKER_BOT_TOKEN", "TELEGRAM_TRACKER_CHAT_IDS"
+        "FUNDING_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+        "TELEGRAM_TRACKER_BOT_TOKEN", "TELEGRAM_TRACKER_CHAT_IDS",
+        "EARN_TRACKER_BOT_TOKEN", "EARN_TRACKER_CHAT_IDS"
     ]
     
     final_env = []

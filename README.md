@@ -29,9 +29,8 @@
 |---|---|---|
 | `volume_tracker.py` | Аномальные минутные объёмы, серии зелёных свечей, волатильность, пачки мелких сделок | ✅ работает |
 | `telegram_tracker.py` | User-аккаунты Telegram (Telethon) слушают сообщения от заданных отправителей и пересылают алерт ботом | ✅ работает |
-| `earn_tracker.py` | Большая разница ставок Simple Earn (гибкие продукты) по токену между Binance, Bybit и OKX — алерт в чат Telegram Tracker | ✅ работает |
+| `earn_tracker.py` | Большая разница ставок Simple Earn (гибкие продукты) по токену между Binance, Bybit и OKX — алерт отдельным ботом | ✅ работает |
 | `funding_monitor.py` | Ставка фандинга ниже порога в окне перед расчётом | ⏸ выключен |
-| `hedge_strategy.py` | Риск ликвидации и невыгодность хеджа long/short | ⏸ выключен |
 
 Вспомогательные скрипты:
 
@@ -76,15 +75,14 @@ MONGO_URI=mongodb://...
 # Имена баз и коллекций (у каждого бота свои)
 MONGO_DB_NAME_VOLUME_TRACKER=...      MONGO_COLLECTION_NAME_VOLUME_TRACKER=...
 MONGO_DB_NAME_FUNDING_MONITOR=...     MONGO_COLLECTION_NAME_FUNDING_MONITOR=...
-MONGO_DB_NAME_HEDGE_STRATEGY=...      MONGO_COLLECTION_NAME_HEDGE_STRATEGY=...
 MONGO_DB_NAME_EARN_TRACKER=...        MONGO_COLLECTION_NAME_EARN_TRACKER=...
 
 # Токены ботов и чаты для алертов
 VOLUME_TRACKER_TOKEN=...              VOLUME_TRACKER_CHAT_IDS=-100...,-100...
-TELEGRAM_TRACKER_BOT_TOKEN=...        TELEGRAM_TRACKER_CHAT_IDS=123...,456...   # + алерты earn_tracker
+TELEGRAM_TRACKER_BOT_TOKEN=...        TELEGRAM_TRACKER_CHAT_IDS=123...,456...
+EARN_TRACKER_BOT_TOKEN=...            EARN_TRACKER_CHAT_IDS=123...
 FUNDING_BOT_TOKEN=...
-HEDGE_BOT_TOKEN=...
-TELEGRAM_CHAT_ID=-100...              # общий чат для фандинга и хеджа
+TELEGRAM_CHAT_ID=-100...              # чат(ы) для фандинга, через запятую
 ```
 
 `*_CHAT_IDS` — список ID через запятую.
@@ -233,31 +231,6 @@ TELEGRAM_CHAT_ID=-100...              # общий чат для фандинг�
 - Если в одном проходе сработало несколько токенов — один звук (сводка), подробности приходят без звука.
 - Открытые инциденты хранятся в коллекции `funding_monitor_state` той же базы и фиксируются только после реальной доставки в Telegram — перезапуск и сбои отправки не дают ни повторного спама, ни пропуска.
 
-### 🔵 Hedge Strategy
-
-```json
-{
-  "global_tracking": true,
-  "tokens": {
-    "TOKEN_NAME": {
-      "active": true,
-      "exchanges": {
-        "Binance": {
-          "deals": {
-            "1": {                      // ID сделки — связывает long и short
-              "active": true,
-              "position": "short",      // long | short
-              "liquidation_price": 0.06,
-              "tokens": 100000
-            }
-          }
-        }
-      }
-    }
-  }
-}
-```
-
 ---
 
 ## ☁️ Деплой в Azure
@@ -291,8 +264,7 @@ mainproject/
 └── funding_checker/
     ├── src/
     │   ├── main.py          # точка входа
-    │   ├── volume_tracker.py, telegram_tracker.py, earn_tracker.py, funding_monitor.py,
-    │   ├── hedge_strategy.py
+    │   ├── volume_tracker.py, telegram_tracker.py, earn_tracker.py, funding_monitor.py
     │   ├── setup_accounts.py, test_notification.py
     │   └── utils/
     │       ├── exchanges.py     # ExchangeAPI + адаптеры бирж

@@ -1,5 +1,5 @@
 """Earn Tracker — сравнивает ставки Simple Earn (только гибкие продукты) на Binance, Bybit и OKX
-и шлёт алерт в чат telegram_tracker, когда по токену большая разница ставок между биржами.
+и шлёт алерт своим ботом (EARN_TRACKER_BOT_TOKEN → EARN_TRACKER_CHAT_IDS), когда по токену большая разница ставок между биржами.
 
 Сигнал (все три условия):
   лучшая ставка − худшая >= min_diff_pp (п.п.),
@@ -36,8 +36,8 @@ load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../.env'))
 logger = setup_logger("earn_tracker")
 
 MONGO_URI = os.getenv("MONGO_URI")
-BOT_TOKEN = os.getenv("TELEGRAM_TRACKER_BOT_TOKEN", "")
-CHAT_IDS = [c.strip() for c in os.getenv("TELEGRAM_TRACKER_CHAT_IDS", "").split(",") if c.strip()]
+BOT_TOKEN = os.getenv("EARN_TRACKER_BOT_TOKEN", "")
+CHAT_IDS = [c.strip() for c in os.getenv("EARN_TRACKER_CHAT_IDS", "").split(",") if c.strip()]
 
 DB_NAME = os.getenv("MONGO_DB_NAME_EARN_TRACKER") or "earn_tracker"
 CONFIG_COLLECTION = os.getenv("MONGO_COLLECTION_NAME_EARN_TRACKER") or "earn_tracker_collection"
@@ -557,7 +557,7 @@ async def _send(text: str, silent: bool) -> bool:
 
 async def run_earn_tracker():
     if not BOT_TOKEN or not CHAT_IDS:
-        logger.error("Earn tracker: TELEGRAM_TRACKER_BOT_TOKEN или TELEGRAM_TRACKER_CHAT_IDS не заданы — не запускаюсь")
+        logger.error("Earn tracker: EARN_TRACKER_BOT_TOKEN или EARN_TRACKER_CHAT_IDS не заданы — не запускаюсь")
         return
     tracker = EarnTracker(FETCHERS, _send, MongoStateStore())
     while True:
