@@ -103,13 +103,15 @@ TELEGRAM_CHAT_ID=123...,-100...       # чаты для алертов фанд�
 
 Свой бот `VOLUME_TRACKER_TOKEN`: алерты — в `VOLUME_TRACKER_CHAT_IDS`, управлять может только `VOLUME_TRACKER_ADMIN_IDS`
 (ваш Telegram ID; удобнее в личке с ботом). Пары — **только полные**: `BTCUSDT`, `BTCUSDC`.
+После пары бот спрашивает рынок: **📈 спот** или **📊 бессрочный фьючерс** (perpetual с той же котировкой). Спот и фьючерс
+одной пары — отдельные записи со своими порогами (объём на фьючерсах обычно в разы больше). В алертах — `[BYBIT · СПОТ]` / `[BYBIT · ФЬЮЧ]`.
 
 ```
 /add ПАРА     — карточка: [🏦 Биржи], у каждой проверки [вкл/выкл] одним нажатием и [⚙️] параметры → [✅ Сохранить]
 /edit         — изменить пару (выбор кнопкой)
 /delete       — перестать следить (с подтверждением)
 /list         — пары и их проверки, кнопки ✏️ / ⏸ пауза / 🗑
-/check ПАРА   — объём и волатильность последней закрытой минуты на биржах
+/check ПАРА   — объём и волатильность последней закрытой минуты на биржах (спот и фьючерс отдельно)
 /settings     — вкл/выкл бота, пауза между алертами 🚨 объёма, сколько пар на биржу проверять
 ```
 
@@ -121,15 +123,18 @@ TELEGRAM_CHAT_ID=123...,-100...       # чаты для алертов фанд�
 - 🟢 **Свечи** — N закрытых минуток подряд зелёные, у каждой волатильность не выше Z% (одна граница на все свечи).
 - 📉 **Затишье** — 3 закрытые минутки подряд с волатильностью не выше Z% (и не нулевой).
 
-🏦 **Биржи**: при `/add` бот сам проверяет, где есть спот-пара (биржа отдаёт свечи). Если биржа называет пару иначе
+🏦 **Биржи**: при `/add` бот сам проверяет, где есть пара на выбранном рынке (биржа отдаёт свечи).
+Фьючерсы: OKX — `BTC-USDT-SWAP`, BingX — `BTC-USDT`, Gate — `BTC_USDT` (только USDT), Hyperliquid — `BTC` (только USDC),
+USDC-перпы Bybit/Bitget — `BTCPERP`, остальные — `BTCUSDT`. Объём везде в $: у OKX и Gate фьючерсный объём приходит
+в контрактах и пересчитывается в монеты. Если биржа называет пару иначе
 (Bybit Alpha, `UBTC` на Hyperliquid) — «✏️ Свой тикер»: он запрашивается как есть, без переформатирования.
 
 **MongoDB** (база `MONGO_DB_NAME_VOLUME_TRACKER`):
 - `MONGO_COLLECTION_NAME_VOLUME_TRACKER` (сейчас `exchange_configs`) — документ `_id: "settings"`:
   `{"global_tracking": true, "anomaly_cooldown_min": 5, "max_symbols_per_exchange": 30}`;
-- `volume_tracker_tokens` — по документу на пару (пишет бот):
+- `volume_tracker_tokens` — по документу на пару и рынок, `_id` = `ПАРА:spot` / `ПАРА:futures` (пишет бот):
   ```json
-  {"_id": "BTCUSDT", "exchanges": ["Binance", "Bybit"], "symbols": {"Hyperliquid": "UBTC"}, "paused": false,
+  {"_id": "BTCUSDT:spot", "market": "spot", "exchanges": ["Binance", "Bybit"], "symbols": {"Hyperliquid": "UBTC"}, "paused": false,
    "volume": {"enabled": true, "min_usd": 50000, "max_volatility": 0.04},
    "green":  {"enabled": false, "count": 5, "max_volatility": 0.001},
    "quiet":  {"enabled": false, "max_volatility": 0.003}}

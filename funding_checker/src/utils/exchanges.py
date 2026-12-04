@@ -199,12 +199,16 @@ class OKXAPI(ExchangeAPI):
         interval_map = {"1": "1m", "5": "5m", "15": "15m", "30": "30m", "60": "1H", "240": "4H", "D": "1D"}
         okx_interval = interval_map.get(str(interval), "1m")
         url = f"https://www.okx.com/api/v5/market/history-candles?instId={symbol}&bar={okx_interval}&limit={limit}"
-        # Note: OKX uses same endpoint for spot and swap history
+        # Один эндпоинт для спота и бессрочных (instId BTC-USDT-SWAP)
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    return data.get('data', [])
+                    rows = data.get('data', [])
+                    if category != "spot":
+                        # у SWAP поле 5 — объём в контрактах (BTC: 1 контракт = 0.01 BTC), поле 6 — в монетах
+                        rows = [[r[0], r[1], r[2], r[3], r[4], r[6]] for r in rows if len(r) > 6]
+                    return rows
         except: pass
         return []
 
@@ -270,7 +274,11 @@ class BitgetAPI(ExchangeAPI):
         if category == "spot":
             url = f"https://api.bitget.com/api/v2/spot/market/candles?symbol={symbol}&granularity={bitget_interval}&limit={limit}"
         else:
-            url = f"https://api.bitget.com/api/v2/mix/market/candles?symbol={symbol}&granularity={bitget_interval}&limit={limit}"
+            # productType обязателен (без него Bitget отвечает 400): USDC-перпы называются BTCPERP
+            product = "USDC-FUTURES" if symbol.endswith("PERP") else "USDT-FUTURES"
+            # у фьючерсов свои названия периодов: 1m / 1H, а не 1min / 1h как на споте
+            mix_interval = {"1": "1m", "5": "5m", "15": "15m", "30": "30m", "60": "1H", "D": "1D", "240": "4H"}.get(str(interval), "1m")
+            url = f"https://api.bitget.com/api/v2/mix/market/candles?symbol={symbol}&productType={product}&granularity={mix_interval}&limit={limit}"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
@@ -351,7 +359,11 @@ class BingXAPI(ExchangeAPI):
             async with session.get(url) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    return data.get('data', [])
+                    rows = data.get('data', []) or []
+                    if category != "spot":
+                        rows = [[r["time"], r["open"], r["high"], r["low"], r["close"], r["volume"]]
+                                for r in rows if isinstance(r, dict)]
+                    return rows
         except: pass
         return []
 
@@ -411,11 +423,19 @@ class GateAPI(ExchangeAPI):
     async def fetch_klines(self, session, symbol, interval, limit, category="spot"):
         interval_map = {"1": "1m", "5": "5m", "15": "15m", "30": "30m", "60": "1h", "D": "1d", "240": "4h"}
         gate_interval = interval_map.get(str(interval), "1m")
-        url = f"https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair={symbol}&interval={gate_interval}&limit={limit}"
+        if category == "spot":
+            url = f"https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair={symbol}&interval={gate_interval}&limit={limit}"
+        else:
+            url = f"https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract={symbol}&interval={gate_interval}&limit={limit}"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
-                    return await resp.json()
+                    data = await resp.json()
+                    if category != "spot":
+                        # v — в контрактах, sum — объём в USDT; приводим к формату спота (объём в монетах = sum / close)
+                        data = [[r["t"], r["sum"], r["c"], r["h"], r["l"], r["o"], float(r["sum"]) / float(r["c"])]
+                                for r in data if isinstance(r, dict) and float(r.get("c") or 0) > 0]
+                    return data
         except: pass
         return []
 
@@ -471,16 +491,24 @@ class HyperliquidAPI(ExchangeAPI):
         return set(meta.keys())
 
     async def fetch_klines(self, session, symbol, interval, limit, category="spot"):
-        meta = await self._get_spot_meta(session)
-        coin = meta.get(symbol)
+        if category == "spot":
+            meta = await self._get_spot_meta(session)
+            coin = meta.get(symbol)
+        else:
+            coin = symbol                       # бессрочный контракт: просто тикер монеты (BTC)
         if not coin: return []
         interval_map = {"1": "1m", "5": "5m", "15": "15m", "30": "30m", "60": "1h", "D": "1d", "240": "4h"}
         hl_interval = interval_map.get(str(interval), "1m")
+        minutes = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440}[hl_interval]
+        now_ms = int(time.time() * 1000)
         url = "https://api.hyperliquid.xyz/info"
-        payload = {"type": "candleSnapshot", "req": {"coin": coin, "interval": hl_interval}}
+        payload = {"type": "candleSnapshot", "req": {"coin": coin, "interval": hl_interval,
+                                                     "startTime": now_ms - (int(limit) + 2) * minutes * 60_000, "endTime": now_ms}}
         try:
             async with session.post(url, json=payload) as resp:
-                if resp.status == 200: return await resp.json()
+                if resp.status == 200:
+                    data = await resp.json()
+                    return data if isinstance(data, list) else []
         except: pass
         return []
 
@@ -530,7 +558,10 @@ class AsterdexAPI(ExchangeAPI):
     async def fetch_klines(self, session, symbol, interval, limit, category="spot"):
         interval_map = {"1": "1m", "5": "5m", "15": "15m", "30": "30m", "60": "1h", "D": "1d", "240": "4h"}
         ast_interval = interval_map.get(str(interval), "1m")
-        url = f"https://api.asterdex.com/fapi/v1/klines?symbol={symbol}&interval={ast_interval}&limit={limit}"
+        if category == "spot":
+            url = f"https://sapi.asterdex.com/api/v1/klines?symbol={symbol}&interval={ast_interval}&limit={limit}"
+        else:
+            url = f"https://fapi.asterdex.com/fapi/v1/klines?symbol={symbol}&interval={ast_interval}&limit={limit}"
         try:
             async with session.get(url) as resp:
                 if resp.status == 200: return await resp.json()

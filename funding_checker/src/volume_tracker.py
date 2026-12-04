@@ -129,16 +129,29 @@ def legacy_token_config(pair: str, doc: Dict) -> Dict:
         token["volty_handels"] = float(quiet["max_volatility"])
     return token
 
+MARKETS = ("spot", "futures")       # спот / бессрочные фьючерсы (perpetual) с той же котировкой, что у пары
+
+def market_category(market: str) -> str:
+    """Категория для адаптеров бирж: spot или linear (бессрочные USDT/USDC-контракты)."""
+    return "spot" if market != "futures" else "linear"
+
+def market_tag(exchange: str, market: str) -> str:
+    return f"{exchange.upper()} · {'ФЬЮЧ' if market == 'futures' else 'СПОТ'}"
+
 def build_exchange_configs(tokens: Dict[str, Dict]) -> List[Dict]:
-    """Токены → список «биржа + её токены» (формат, с которым работают мониторы бирж). Пауза — пропуск."""
-    exchange_tokens: Dict[str, List[Dict]] = {}
-    for pair, doc in sorted(tokens.items()):
+    """Токены → список «биржа + рынок + токены» (формат, с которым работают мониторы). Пауза — пропуск.
+    Ключ токена — «ПАРА:рынок» (BTCUSDT:spot, BTCUSDT:futures): у спота и фьючерса пары свои пороги."""
+    exchange_tokens: Dict[Tuple[str, str], List[Dict]] = {}
+    for key, doc in sorted(tokens.items()):
         if doc.get("paused"):
             continue
+        pair = key.split(":")[0]
+        market = doc.get("market") or (key.split(":")[1] if ":" in key else "spot")
         cfg = legacy_token_config(pair, doc)
         for ex in doc.get("exchanges") or []:
-            exchange_tokens.setdefault(ex.lower().strip(), []).append(cfg)
-    return [{"exchange": ex, "global_tracking": True, "tokens": toks} for ex, toks in exchange_tokens.items()]
+            exchange_tokens.setdefault((ex.lower().strip(), market), []).append(cfg)
+    return [{"exchange": ex, "market": market, "global_tracking": True, "tokens": toks}
+            for (ex, market), toks in exchange_tokens.items()]
 
 def _fetch_exchanges_config_from_mongo() -> Optional[List[Dict]]:
     """Читает настройки и токены из Mongo и группирует токены по биржам. None — при ошибке (не кэшируется)."""
@@ -163,8 +176,11 @@ def split_pair(symbol: str) -> Optional[Tuple[str, str]]:
             return symbol[:-len(quote)], quote
     return None
 
-def format_symbol_for_exchange(symbol: str, exchange: str) -> str:
-    """Полная пара (BTCUSDT, BTCUSDC) → формат биржи: OKX/BingX — BTC-USDT, Gate — BTC_USDT, Hyperliquid — BTC."""
+def format_symbol_for_exchange(symbol: str, exchange: str, market: str = "spot") -> str:
+    """Полная пара (BTCUSDT, BTCUSDC) → формат биржи.
+    Спот: OKX/BingX — BTC-USDT, Gate — BTC_USDT, Hyperliquid — BTC, остальные — BTCUSDT.
+    Бессрочные фьючерсы: OKX — BTC-USDT-SWAP, BingX — BTC-USDT, Gate — BTC_USDT (только USDT), Hyperliquid — BTC
+    (только USDC), Bybit/Bitget USDC — BTCPERP, остальные — BTCUSDT. "" — на этой бирже такого контракта нет."""
     if not symbol: return symbol
     exchange = exchange.lower().strip()
     if "-" in symbol or "_" in symbol:
@@ -173,6 +189,18 @@ def format_symbol_for_exchange(symbol: str, exchange: str) -> str:
     if not parts:
         return symbol
     base, quote = parts
+    if market == "futures":
+        if exchange == "okx":
+            return f"{base}-{quote}-SWAP"
+        if exchange == "bingx":
+            return f"{base}-{quote}"
+        if exchange == "gate":
+            return f"{base}_{quote}" if quote == "USDT" else ""
+        if exchange == "hyperliquid":
+            return base if quote == "USDC" else ""
+        if exchange in ["bybit", "bitget"] and quote == "USDC":
+            return f"{base}PERP"
+        return symbol
     if exchange in ["okx", "bingx"]:
         return f"{base}-{quote}"
     if exchange == "gate":
@@ -184,6 +212,7 @@ def format_symbol_for_exchange(symbol: str, exchange: str) -> str:
 def get_watchlist_for_exchange(exchange_doc: Dict) -> List[str]:
     result = []
     exchange = exchange_doc.get("exchange", "bybit").lower()
+    market = exchange_doc.get("market", "spot")
     if "tokens" in exchange_doc:
         tokens = exchange_doc["tokens"]
         for t in tokens:
@@ -197,7 +226,7 @@ def get_watchlist_for_exchange(exchange_doc: Dict) -> List[str]:
             if symbol and enabled:
                 # свой тикер для биржи ({биржа}_symbol) — уже в формате биржи, не переформатируем
                 own = not isinstance(t, str) and t.get(f"{exchange}_symbol")
-                formatted = symbol if own else format_symbol_for_exchange(symbol, exchange)
+                formatted = symbol if own else format_symbol_for_exchange(symbol, exchange, market)
                 if formatted:
                     result.append(formatted)
     return result
@@ -205,7 +234,8 @@ def get_watchlist_for_exchange(exchange_doc: Dict) -> List[str]:
 def get_token_config_for_exchange(exchange_doc: Dict) -> Dict:
     result = {}
     exchange = exchange_doc.get("exchange", "bybit").lower()
-    
+    market = exchange_doc.get("market", "spot")
+
     if "tokens" in exchange_doc:
         for token in exchange_doc["tokens"]:
             if isinstance(token, str):
@@ -213,7 +243,7 @@ def get_token_config_for_exchange(exchange_doc: Dict) -> Dict:
             else:
                 own_symbol = token.get(f"{exchange}_symbol")
                 raw_symbol = own_symbol or token.get("symbol")
-                symbol = own_symbol or format_symbol_for_exchange(raw_symbol, exchange)
+                symbol = own_symbol or format_symbol_for_exchange(raw_symbol, exchange, market)
                 
                 enabled = token.get("enabled", True)
                 if symbol and enabled:
@@ -301,16 +331,18 @@ class CycleKlines:
     сразу с запасом под все проверки. Лишние старые свечи проверки не используют —
     все они сортируют свечи по времени или ищут нужную по timestamp."""
 
-    def __init__(self, api: ExchangeAPI, session, symbols_config: Dict):
+    def __init__(self, api: ExchangeAPI, session, symbols_config: Dict, market: str = "spot"):
         self.api = api
         self.session = session
         self.symbols_config = symbols_config
+        self.market = market
+        self.tag = market_tag(api.exchange_name, market)      # «BYBIT · ФЬЮЧ» — в алертах и логах
         self._data: Dict[str, List[Any]] = {}
 
     async def get(self, symbol: str) -> List[Any]:
         if symbol not in self._data:
             limit = _klines_limit_for(self.symbols_config.get(symbol))
-            self._data[symbol] = await self.api.fetch_klines(self.session, symbol, "1", limit)
+            self._data[symbol] = await self.api.fetch_klines(self.session, symbol, "1", limit, market_category(self.market))
         return self._data[symbol]
 
 async def check_green_candles_for_symbols(api: ExchangeAPI, symbols_config, klines: CycleKlines):
@@ -325,15 +357,15 @@ async def check_green_candles_for_symbols(api: ExchangeAPI, symbols_config, klin
             if not candles: continue
             pattern_found, candle_details = analyze_green_candles_with_volatility(api, candles, required_count, volatility_thresholds)
             if pattern_found:
-                msg = f"🟢 [{api.exchange_name.upper()}] {symbol}: Обнаружено {required_count} подряд зеленых свечей с подходящей волатильностью!\n\n"
+                msg = f"🟢 [{klines.tag}] {symbol}: Обнаружено {required_count} подряд зеленых свечей с подходящей волатильностью!\n\n"
                 for i, detail in enumerate(candle_details):
                     msg += f"Свеча {i+1}: волатильность {detail['volatility']:.3%} (≤{detail['volatility_threshold']:.3%})\n"
-                cache_key = f"{api.exchange_name}_green_vol_{symbol}_{required_count}"
+                cache_key = f"{api.exchange_name}_{klines.market}_green_vol_{symbol}_{required_count}"
                 if get_cached_data(cache_key, _api_cache) is None:
                     await TelegramManager.send_message(TOKEN, CHAT_IDS, msg, use_markdown=False)
                     set_cache_data(cache_key, True, 300, _api_cache)
         except Exception as e:
-            logger.warning(f"[{api.exchange_name.upper()}] green_candles check failed for {symbol}: {e}")
+            logger.warning(f"[{klines.tag}] green_candles check failed for {symbol}: {e}")
 
 async def check_solo_volatility_for_symbols(api: ExchangeAPI, symbols_config, klines: CycleKlines):
     for symbol, config in symbols_config.items():
@@ -361,20 +393,22 @@ async def check_solo_volatility_for_symbols(api: ExchangeAPI, symbols_config, kl
                 t1 = datetime.datetime.fromtimestamp(p1[0] / 1000).strftime('%H:%M')
                 t2 = datetime.datetime.fromtimestamp(p2[0] / 1000).strftime('%H:%M')
                 t3 = datetime.datetime.fromtimestamp(p3[0] / 1000).strftime('%H:%M')
-                msg = (f"📉 [{api.exchange_name.upper()}] {symbol}: Низкая волатильность на 3 свечах!\n\n"
+                msg = (f"📉 [{klines.tag}] {symbol}: Низкая волатильность на 3 свечах!\n\n"
                        f"Свеча 1 ({t1}): {v1:.3%}\n"
                        f"Свеча 2 ({t2}): {v2:.3%}\n"
                        f"Свеча 3 ({t3}): {v3:.3%}\n"
                        f"Порог: ≤{threshold:.3%}")
-                cache_key = f"{api.exchange_name}_solo_vol_{symbol}_{p1[0]}_{p2[0]}_{p3[0]}"
+                cache_key = f"{api.exchange_name}_{klines.market}_solo_vol_{symbol}_{p1[0]}_{p2[0]}_{p3[0]}"
                 if get_cached_data(cache_key, _api_cache) is None:
                     await TelegramManager.send_message(TOKEN, CHAT_IDS, msg, use_markdown=False)
                     set_cache_data(cache_key, True, 120, _api_cache)
         except Exception as e:
-            logger.warning(f"[{api.exchange_name.upper()}] solo_volatility check failed for {symbol}: {e}")
+            logger.warning(f"[{klines.tag}] solo_volatility check failed for {symbol}: {e}")
 
 async def check_volume_rest_for_exchange(exchange_doc: Dict):
     exchange_name = exchange_doc.get("exchange", "bybit")
+    market = exchange_doc.get("market", "spot")
+    tag = market_tag(exchange_name, market)
     try:
         api = get_exchange_api(exchange_name)
     except ValueError as e:
@@ -384,10 +418,11 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
     while True:
         try:
             all_configs = await get_all_exchanges_config_from_mongo()
-            current_doc = next((d for d in all_configs if d.get("exchange", "bybit") == exchange_name), exchange_doc)
+            current_doc = next((d for d in all_configs if d.get("exchange", "bybit") == exchange_name
+                                and d.get("market", "spot") == market), exchange_doc)
             watchlist = get_watchlist_for_exchange(current_doc)
             token_config = get_token_config_for_exchange(current_doc)
-            logger.info(f"[{exchange_name.upper()}] Watchlist: {watchlist}")
+            logger.info(f"[{tag}] Watchlist: {watchlist}")
             if not watchlist:
                 await asyncio.sleep(60)
                 continue
@@ -400,7 +435,8 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
             min_end_ms = (min_start + 59) * 1000
             
             avail_cache_key = f"{api.exchange_name}_avail_symbols"
-            avail_symbols = get_cached_data(avail_cache_key, _api_cache)
+            # Список спот-пар биржи для фьючерсов не подходит — там пару при добавлении проверил бот (по свечам)
+            avail_symbols = set(watchlist) if market == "futures" else get_cached_data(avail_cache_key, _api_cache)
             if avail_symbols is None:
                 avail_symbols = await api.get_available_symbols(session)
                 if avail_symbols: 
@@ -415,7 +451,7 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
                 await asyncio.sleep(60)
                 continue
 
-            klines = CycleKlines(api, session, token_config)
+            klines = CycleKlines(api, session, token_config, market)
             await check_green_candles_for_symbols(api, token_config, klines)
             await check_solo_volatility_for_symbols(api, token_config, klines)
             
@@ -452,11 +488,11 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
                         continue
                     if (min_vol > cfg["minute_volume"]) and (volatility is not None and volatility <= cfg["volatility"]):
                         # Антиспам: по паре на бирже — не чаще раза в anomaly_cooldown_min минут (1 = каждую минуту)
-                        cooldown_key = f"{api.exchange_name}_anomaly_{symbol}"
+                        cooldown_key = f"{api.exchange_name}_{market}_anomaly_{symbol}"
                         if get_cached_data(cooldown_key, _api_cache) is not None:
                             logger.info(f"[{api.exchange_name.upper()}] {symbol}: аномалия, но пауза между алертами ещё идёт")
                             continue
-                        msg = f"🚨 [{api.exchange_name.upper()}] АНОМАЛЬНАЯ АКТИВНОСТЬ!\n\n"
+                        msg = f"🚨 [{tag}] АНОМАЛЬНАЯ АКТИВНОСТЬ!\n\n"
                         msg += f"{symbol}: объем за минуту {time.strftime('%Y-%m-%d %H:%M', time.gmtime(min_start))} = {min_vol:.2f} $\n"
                         
                         volty_str = f"{volatility:.4%}" if volatility is not None else "N/A"
@@ -481,7 +517,7 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
                 except Exception as e:
                     logger.error(f"Error processing {symbol} on {api.exchange_name}: {e}")
             
-            logger.info(f"[HEARTBEAT] [{exchange_name.upper()}] Processed {len(filtered)} symbols via REST.")
+            logger.info(f"[HEARTBEAT] [{tag}] Processed {len(filtered)} symbols via REST.")
             
             heartbeat_counter += 1
             if heartbeat_counter % 10 == 0:
@@ -506,13 +542,14 @@ async def run_all_exchange_monitors():
             if all_exchange_configs:
                 for config in all_exchange_configs:
                     exchange_name = config.get("exchange", "bybit").lower().strip()
-                    current_exchanges.add(exchange_name)
-                    
+                    monitor_key = f"{exchange_name}:{config.get('market', 'spot')}"     # спот и фьючерсы — разные мониторы
+                    current_exchanges.add(monitor_key)
+
                     # If monitor not active or was crashed/finished, start it
-                    if exchange_name not in _active_monitors or _active_monitors[exchange_name].done():
-                        logger.info(f"Starting monitor task for {exchange_name.upper()}...")
+                    if monitor_key not in _active_monitors or _active_monitors[monitor_key].done():
+                        logger.info(f"Starting monitor task for {monitor_key.upper()}...")
                         task = asyncio.create_task(check_volume_rest_for_exchange(config))
-                        _active_monitors[exchange_name] = task
+                        _active_monitors[monitor_key] = task
             else:
                 logger.warning("No exchange configurations found in MongoDB.")
                 

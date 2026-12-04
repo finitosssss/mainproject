@@ -1,7 +1,9 @@
 """Команды бота volume_tracker: токены (полные пары, например BTCUSDT или BTCUSDC) и все их проверки — кнопками.
 
-Карточка пары: основное — 🏦 биржи (только где есть спот-пара; можно задать свой тикер для биржи) и 🚨 аномальный
-объём; отдельные проверки свечей, включаются для каждой пары — 🟢 зелёные свечи и 📉 затишье (3 свечи).
+После пары бот спрашивает рынок: 📈 спот или 📊 бессрочный фьючерс. Спот и фьючерс одной пары — отдельные записи
+со своими порогами (ключ «ПАРА:рынок», например BTCUSDT:futures).
+Карточка: основное — 🏦 биржи (только где есть пара на выбранном рынке; можно задать свой тикер для биржи) и
+🚨 аномальный объём; отдельные проверки свечей, включаются для каждой пары — 🟢 зелёные свечи и 📉 затишье (3 свечи).
 Сохранённые токены лежат в MongoDB (volume_tracker_tokens), проверки в volume_tracker.py перечитывают их раз в минуту.
 Алерты по-прежнему уходят в VOLUME_TRACKER_CHAT_IDS; управлять могут только VOLUME_TRACKER_ADMIN_IDS.
 """
@@ -22,7 +24,7 @@ from utils.exchanges import get_exchange_api
 from utils.telegram import _mask
 from utils.tg_bot import BotApi, kb, rows, force_reply
 from volume_tracker import (TOKEN, DB_NAME, COLLECTION_NAME, TOKENS_COLLECTION, SETTINGS_ID, parse_settings,
-                            split_pair, format_symbol_for_exchange, _get_mongo_client)
+                            split_pair, format_symbol_for_exchange, _get_mongo_client, MARKETS, market_category)
 
 logger = setup_logger("volume_bot")
 
@@ -36,6 +38,21 @@ AWAIT_SEC = 600
 AVAIL_CACHE_SEC = 300
 CANCEL = ("✖ Отмена", "x")
 STALE = "Кнопка устарела — начните заново: /add ПАРА"
+MARKET_LABEL = {"spot": "📈 Спот", "futures": "📊 Фьючерс"}
+MARKET_SHORT = {"spot": "спот", "futures": "фьюч"}
+MARKET_WHAT = {"spot": "спот-пара", "futures": "бессрочный фьючерс"}
+
+
+def make_key(pair: str, market: str) -> str:
+    return f"{pair}:{market}"
+
+
+def split_key(key: str) -> Optional[Tuple[str, str]]:
+    """«BTCUSDT:futures» → (BTCUSDT, futures); None — ключ кривой."""
+    parts = key.split(":")
+    if len(parts) != 2 or parts[1] not in MARKETS or not PAIR_RE.fullmatch(parts[0]) or not split_pair(parts[0]):
+        return None
+    return parts[0], parts[1]
 
 USD_CHOICES = [10_000, 25_000, 50_000, 100_000, 250_000, 500_000]
 VOL_CHOICES = [0.005, 0.01, 0.02, 0.03, 0.04, 0.05]                 # волатильность свечи для «объёма»
@@ -70,7 +87,7 @@ BOT_COMMANDS = [
 ]
 USAGE = (
     "<b>Команды</b>\n"
-    "/add ПАРА — следить за парой (только полная пара: <code>BTCUSDT</code>, <code>BTCUSDC</code>)\n"
+    "/add ПАРА — следить за парой (только полная пара: <code>BTCUSDT</code>, <code>BTCUSDC</code>), затем выбрать 📈 спот или 📊 фьючерс\n"
     "/edit — изменить биржи и проверки\n"
     "/delete — перестать следить\n"
     "/list — пары, проверки, ⏸ пауза\n"
@@ -169,23 +186,29 @@ class VolumeStore:
         return res.deleted_count > 0
 
 
-async def has_candles(exchange: str, symbol: str) -> bool:
-    """Есть ли спот-пара на бирже — по факту: биржа отдаёт минутные свечи."""
+async def _false() -> bool:
+    return False
+
+
+async def has_candles(exchange: str, symbol: str, market: str = "spot") -> bool:
+    """Есть ли пара на бирже на этом рынке — по факту: биржа отдаёт минутные свечи."""
+    if not symbol:
+        return False
     try:
         session = await SessionManager.get_session()
-        return bool(await get_exchange_api(exchange).fetch_klines(session, symbol, "1", 2))
+        return bool(await get_exchange_api(exchange).fetch_klines(session, symbol, "1", 2, market_category(market)))
     except asyncio.CancelledError:
         raise
     except Exception:
         return False
 
 
-async def last_minute(exchange: str, symbol: str) -> Optional[Tuple[float, float, int]]:
+async def last_minute(exchange: str, symbol: str, market: str = "spot") -> Optional[Tuple[float, float, int]]:
     """Последняя закрытая минута: (объём $, волатильность, время мс) или None."""
     try:
         session = await SessionManager.get_session()
         api = get_exchange_api(exchange)
-        candles = [api.parse_kline(c) for c in await api.fetch_klines(session, symbol, "1", 3)]
+        candles = [api.parse_kline(c) for c in await api.fetch_klines(session, symbol, "1", 3, market_category(market))]
         candles = sorted((c for c in candles if c[0] is not None), key=lambda c: c[0], reverse=True)
         if len(candles) < 2:
             return None
@@ -207,21 +230,31 @@ class Draft:
     checks: Dict[str, dict] = field(default_factory=lambda: deepcopy(DEFAULT_CHECKS))
     paused: bool = False
     editing: bool = False
+    market: str = "spot"
+
+    @property
+    def key(self) -> str:
+        return make_key(self.pair, self.market)
+
+    @property
+    def title(self) -> str:
+        return f"<b>{html.escape(self.pair)}</b> · {MARKET_LABEL[self.market]}"
 
     def symbol_for(self, exchange: str) -> str:
-        return self.symbols.get(exchange) or format_symbol_for_exchange(self.pair, exchange)
+        return self.symbols.get(exchange) or format_symbol_for_exchange(self.pair, exchange, self.market)
 
     def to_doc(self) -> dict:
-        return {"exchanges": list(self.exchanges), "symbols": dict(self.symbols), "paused": self.paused,
-                **deepcopy(self.checks)}
+        return {"market": self.market, "exchanges": list(self.exchanges), "symbols": dict(self.symbols),
+                "paused": self.paused, **deepcopy(self.checks)}
 
     @classmethod
-    def from_doc(cls, pair: str, doc: dict) -> "Draft":
+    def from_doc(cls, key: str, doc: dict) -> "Draft":
+        pair, market = split_key(key) or (key.split(":")[0], doc.get("market", "spot"))
         checks = deepcopy(DEFAULT_CHECKS)
         for k in checks:
             checks[k].update(doc.get(k) or {})
         return cls(pair, [e for e in doc.get("exchanges") or [] if e in EXCHANGES], dict(doc.get("symbols") or {}),
-                   checks, bool(doc.get("paused")), editing=True)
+                   checks, bool(doc.get("paused")), editing=True, market=market)
 
 
 class VolumeBot:
@@ -239,13 +272,17 @@ class VolumeBot:
         self._avail: Dict[str, Tuple[float, List[str]]] = {}
 
     # --- данные
-    async def available(self, pair: str) -> List[str]:
-        cached = self._avail.get(pair)
+    async def available(self, pair: str, market: str = "spot") -> List[str]:
+        """Биржи, где есть пара на этом рынке (биржа отдаёт свечи)."""
+        key = make_key(pair, market)
+        cached = self._avail.get(key)
         if cached and self.clock() - cached[0] < AVAIL_CACHE_SEC:
             return list(cached[1])
-        found = await asyncio.gather(*(self.candles_check(ex, format_symbol_for_exchange(pair, ex)) for ex in EXCHANGES))
+        symbols = {ex: format_symbol_for_exchange(pair, ex, market) for ex in EXCHANGES}
+        found = await asyncio.gather(*(self.candles_check(ex, symbols[ex], market) if symbols[ex] else _false()
+                                       for ex in EXCHANGES))
         res = [ex for ex, ok in zip(EXCHANGES, found) if ok]
-        self._avail[pair] = (self.clock(), res)
+        self._avail[key] = (self.clock(), res)
         return list(res)
 
     def _new_id(self, d: Draft) -> str:
@@ -268,9 +305,8 @@ class VolumeBot:
         d = self._draft(did)
         if not d:
             return STALE, None
-        p = html.escape(d.pair)
         c = d.checks
-        title = f"✏️ <b>{p}</b> — изменение" if d.editing else f"➕ <b>{p}</b> — проверьте и сохраните"
+        title = f"✏️ {d.title} — изменение" if d.editing else f"➕ {d.title} — проверьте и сохраните"
         ex_list = ", ".join(f"{ex} ({html.escape(d.symbol_for(ex))})" for ex in d.exchanges) or "<b>не выбраны</b>"
         v, g, q = c["volume"], c["green"], c["quiet"]
         vol_s = (f"🚨 Объём &gt; {usd(v['min_usd'])} за минуту при волатильности ≤ {pct(v['max_volatility'])}"
@@ -297,14 +333,14 @@ class VolumeBot:
         d = self._draft(did)
         if not d:
             return STALE, None
-        avail = await self.available(d.pair)
+        avail = await self.available(d.pair, d.market)
         shown = [ex for ex in EXCHANGES if ex in avail or ex in d.exchanges or ex in d.symbols]
         buttons = [(f"{'✅' if ex in d.exchanges else '▫️'} {ex}", f"et|{did}|{EXCHANGES.index(ex)}") for ex in shown]
-        text = (f"🏦 <b>{html.escape(d.pair)}</b> — на каких биржах следить?\n"
-                f"<i>Показаны биржи, где есть спот-пара. Нет нужной (например, другой тикер на Hyperliquid) — "
+        text = (f"🏦 {d.title} — на каких биржах следить?\n"
+                f"<i>Показаны биржи, где есть {MARKET_WHAT[d.market]}. Нет нужной (биржа называет пару иначе) — "
                 f"«✏️ Свой тикер».</i>")
         if not shown:
-            text += "\n\n⚠️ Спот-пары нет ни на одной бирже."
+            text += f"\n\n⚠️ Нигде нет: {MARKET_WHAT[d.market]}."
         return text, kb(rows(buttons, 2) + [[("✏️ Свой тикер", f"eo|{did}"), ("Готово ✓", f"c|{did}")]])
 
     def screen_override(self, did: str) -> Screen:
@@ -313,7 +349,7 @@ class VolumeBot:
             return STALE, None
         buttons = [(f"{ex}: {d.symbol_for(ex)}", f"eoi|{did}|{i}") for i, ex in enumerate(EXCHANGES)]
         reset = [(f"↺ {ex}", f"eor|{did}|{EXCHANGES.index(ex)}") for ex in d.symbols]
-        return (f"✏️ <b>{html.escape(d.pair)}</b> — свой тикер для биржи\n"
+        return (f"✏️ {d.title} — свой тикер для биржи\n"
                 f"<i>Нужен, если биржа называет пару иначе. Сейчас у кнопок — тикер, который будет запрошен.</i>",
                 kb(rows(buttons, 2) + rows(reset, 3) + [[("← Назад", f"ex|{did}")]]))
 
@@ -322,38 +358,47 @@ class VolumeBot:
         if not d:
             return STALE, None
         c = d.checks[sec]
-        p = html.escape(d.pair)
+        p = d.title
         toggle = [(("✅ Включено" if c.get("enabled") else "⛔ Выключено") + " — нажмите, чтобы переключить", f"st|{did}|{sec}")]
         back = [("← Назад", f"c|{did}")]
         mark = lambda cur, val: "• " if abs(float(cur) - float(val)) < 1e-12 else ""
         if sec == "volume":
-            text = (f"🚨 <b>{p}</b> — аномальный объём\nАлерт, когда объём минутной свечи больше порога, а её волатильность "
+            text = (f"🚨 {p} — аномальный объём\nАлерт, когда объём минутной свечи больше порога, а её волатильность "
                     f"не выше второго порога.\nСейчас: &gt; {usd(c['min_usd'])}, волатильность ≤ {pct(c['max_volatility'])}")
             b1 = [(mark(c["min_usd"], x) + usd(x).replace(" 000", "k"), f"sp|{did}|volume.min_usd|{x}") for x in USD_CHOICES]
             b2 = [(mark(c["max_volatility"], x) + "≤ " + pct(x), f"sp|{did}|volume.max_volatility|{x}") for x in VOL_CHOICES]
             extra = [("✏️ Свой объём", f"in|{did}|volume.min_usd"), ("✏️ Своя волат.", f"in|{did}|volume.max_volatility")]
             return text, kb([toggle] + rows(b1, 3) + rows(b2, 3) + [extra, back])
         if sec == "green":
-            text = (f"🟢 <b>{p}</b> — зелёные свечи\nАлерт, когда N закрытых минуток подряд зелёные и у каждой волатильность "
+            text = (f"🟢 {p} — зелёные свечи\nАлерт, когда N закрытых минуток подряд зелёные и у каждой волатильность "
                     f"не выше порога.\nСейчас: {c['count']} свечей, каждая ≤ {pct(c['max_volatility'])}")
             b1 = [(mark(c["count"], x) + f"{x} свечей", f"sp|{did}|green.count|{x}") for x in GREEN_COUNT_CHOICES]
             b2 = [(mark(c["max_volatility"], x) + "≤ " + pct(x), f"sp|{did}|green.max_volatility|{x}") for x in SMALL_VOL_CHOICES]
             extra = [("✏️ Своё N", f"in|{did}|green.count"), ("✏️ Своя волат.", f"in|{did}|green.max_volatility")]
             return text, kb([toggle] + rows(b1, 4) + rows(b2, 3) + [extra, back])
-        text = (f"📉 <b>{p}</b> — затишье\nАлерт, когда у 3 закрытых минуток подряд волатильность не выше порога "
+        text = (f"📉 {p} — затишье\nАлерт, когда у 3 закрытых минуток подряд волатильность не выше порога "
                 f"(и не нулевая).\nСейчас: ≤ {pct(c['max_volatility'])}")
         b2 = [(mark(c["max_volatility"], x) + "≤ " + pct(x), f"sp|{did}|quiet.max_volatility|{x}") for x in SMALL_VOL_CHOICES]
         return text, kb([toggle] + rows(b2, 3) + [[("✏️ Своя волат.", f"in|{did}|quiet.max_volatility")], back])
 
-    async def start_draft(self, pair: str) -> Screen:
-        existing = await self.store.get_token(pair)
+    async def market_choice(self, pair: str) -> Screen:
+        """Первый шаг /add: какой рынок отслеживать."""
+        have = [m for m in MARKETS if await self.store.get_token(make_key(pair, m))]
+        note = ("\n<i>Уже отслеживается: " + ", ".join(MARKET_SHORT[m] for m in have) + " — откроется изменение.</i>") if have else ""
+        return (f"➕ <b>{html.escape(pair)}</b> — какой рынок отслеживать?{note}\n"
+                f"<i>Спот и фьючерс — отдельные записи со своими порогами.</i>",
+                kb([[("📈 Спот", f"mk|{pair}|spot"), ("📊 Фьючерс (бессрочный)", f"mk|{pair}|futures")], [CANCEL]]))
+
+    async def start_draft(self, pair: str, market: str = "spot") -> Screen:
+        key = make_key(pair, market)
+        existing = await self.store.get_token(key)
         if existing:
-            return await self.card(self._new_id(Draft.from_doc(pair, existing)))
-        avail = await self.available(pair)
+            return await self.card(self._new_id(Draft.from_doc(key, existing)))
+        avail = await self.available(pair, market)
         if not avail:
-            return (f"Спот-пары <b>{html.escape(pair)}</b> нет ни на одной бирже ({', '.join(EXCHANGES)}).\n"
+            return (f"{MARKET_WHAT[market].capitalize()} <b>{html.escape(pair)}</b> нет ни на одной бирже ({', '.join(EXCHANGES)}).\n"
                     f"Проверьте написание: нужна полная пара, например <code>BTCUSDT</code>.", None)
-        return await self.card(self._new_id(Draft(pair, list(avail))))
+        return await self.card(self._new_id(Draft(pair, list(avail), market=market)))
 
     async def save(self, did: str) -> Screen:
         d = self._draft(did)
@@ -361,11 +406,11 @@ class VolumeBot:
             return STALE, None
         if not d.exchanges:
             return await self.card(did)
-        await self.store.save_token(d.pair, d.to_doc())
+        await self.store.save_token(d.key, d.to_doc())
         self.drafts.pop(did, None)
         doc = d.to_doc()
         none_on = not any((doc.get(k) or {}).get("enabled") for k in ("volume", "green", "quiet"))
-        return (f"✅ <b>{html.escape(d.pair)}</b> сохранена: {', '.join(d.exchanges)}\n{checks_line(doc)}"
+        return (f"✅ {d.title} сохранена: {', '.join(d.exchanges)}\n{checks_line(doc)}"
                 + ("\n⚠️ Все проверки выключены — алертов по этой паре не будет" if none_on else "")
                 + ("\n⏸ на паузе — включите в /list" if d.paused else "")
                 + "\n<i>Проверки подхватят изменения в течение минуты.</i>"), None
@@ -376,48 +421,61 @@ class VolumeBot:
         if not tokens:
             return "Пар нет. Добавьте: <code>/add BTCUSDT</code>", None
         blocks, buttons = [], []
-        for pair in sorted(tokens):
-            doc = tokens[pair]
-            head = f"<b>{html.escape(pair)}</b>" + (" ⏸ на паузе" if doc.get("paused") else "") \
+        for key in sorted(tokens):
+            doc = tokens[key]
+            pair, market = split_key(key) or (key, "spot")
+            head = f"<b>{html.escape(pair)}</b> · {MARKET_SHORT[market]}" + (" ⏸ на паузе" if doc.get("paused") else "") \
                    + f" · {', '.join(doc.get('exchanges') or []) or 'биржи не выбраны'}"
             blocks.append(f"{head}\n   {checks_line(doc)}")
-            buttons.append((pair, f"pm|{pair}"))
+            buttons.append((f"{pair} · {MARKET_SHORT[market]}", f"pm|{key}"))
         head = "📋 <b>Пары</b>" + ("" if settings["global_tracking"] else "\n⛔️ Бот выключен в /settings")
         return (head + "\n\n" + "\n\n".join(blocks) + "\n\n<i>Нажмите на пару, чтобы изменить, поставить на паузу или удалить.</i>",
                 kb(rows(buttons, 3)))
 
-    async def screen_pair_menu(self, pair: str) -> Screen:
-        doc = await self.store.get_token(pair)
+    async def screen_pair_menu(self, key: str) -> Screen:
+        doc = await self.store.get_token(key)
         back = [("← К списку", "L")]
+        pair, market = split_key(key)
+        name = f"<b>{html.escape(pair)}</b> · {MARKET_LABEL[market]}"
         if not doc:
-            return f"{html.escape(pair)} нет в списке", kb([back])
+            return f"{name}: нет в списке", kb([back])
         paused = bool(doc.get("paused"))
-        text = (f"<b>{html.escape(pair)}</b>" + (" ⏸ на паузе" if paused else "")
-                + f" · {', '.join(doc.get('exchanges') or []) or 'биржи не выбраны'}\n{checks_line(doc)}")
-        return text, kb([[("✏️ Изменить", f"ed|{pair}"), ("▶️ Включить" if paused else "⏸ Пауза", f"ps|{pair}"),
-                          ("🗑 Удалить", f"dl|{pair}")], back])
+        text = (name + (" ⏸ на паузе" if paused else "")
+                + f"\n{', '.join(doc.get('exchanges') or []) or 'биржи не выбраны'}\n{checks_line(doc)}")
+        return text, kb([[("✏️ Изменить", f"ed|{key}"), ("▶️ Включить" if paused else "⏸ Пауза", f"ps|{key}"),
+                          ("🗑 Удалить", f"dl|{key}")], back])
 
     async def screen_check(self, pair: str) -> Screen:
-        doc = await self.store.get_token(pair)
-        if doc:
-            d = Draft.from_doc(pair, doc)
-            targets = [(ex, d.symbol_for(ex)) for ex in d.exchanges]
-        else:
-            targets = [(ex, format_symbol_for_exchange(pair, ex)) for ex in await self.available(pair)]
-        if not targets:
-            return f"Спот-пары {html.escape(pair)} нет ни на одной бирже", None
-        results = await asyncio.gather(*(self.minute_fetch(ex, sym) for ex, sym in targets))
-        lines = [f"📊 <b>{html.escape(pair)}</b> — последняя закрытая минута", ""]
-        for (ex, sym), r in zip(targets, results):
-            if r is None:
-                lines.append(f"{ex} ({html.escape(sym)}): нет данных")
+        """Последняя закрытая минута по паре — отдельно спот и фьючерс."""
+        lines = [f"📊 <b>{html.escape(pair)}</b> — последняя закрытая минута"]
+        tracked_all = True
+        any_targets = False
+        for market in MARKETS:
+            doc = await self.store.get_token(make_key(pair, market))
+            if doc:
+                d = Draft.from_doc(make_key(pair, market), doc)
+                targets = [(ex, d.symbol_for(ex)) for ex in d.exchanges]
             else:
-                vol, volat, ts = r
-                t = datetime.fromtimestamp(ts / 1000, timezone.utc).strftime("%H:%M UTC")
-                lines.append(f"{ex} ({html.escape(sym)}), {t}: объём {usd(vol)} · волатильность {volat * 100:.3f}%")
-        if doc:
-            lines += ["", f"Пороги: {checks_line(doc)}"]
-        return "\n".join(lines), None if doc else kb([[(f"➕ Следить за {pair}", f"ad|{pair}")]])
+                tracked_all = False
+                targets = [(ex, format_symbol_for_exchange(pair, ex, market)) for ex in await self.available(pair, market)]
+            lines += ["", f"{MARKET_LABEL[market]}" + (" (отслеживается)" if doc else "")]
+            if not targets:
+                lines.append(f"   нигде нет: {MARKET_WHAT[market]}")
+                continue
+            any_targets = True
+            results = await asyncio.gather(*(self.minute_fetch(ex, sym, market) for ex, sym in targets))
+            for (ex, sym), r in zip(targets, results):
+                if r is None:
+                    lines.append(f"   {ex} ({html.escape(sym)}): нет данных")
+                else:
+                    vol, volat, ts = r
+                    t = datetime.fromtimestamp(ts / 1000, timezone.utc).strftime("%H:%M UTC")
+                    lines.append(f"   {ex} ({html.escape(sym)}), {t}: объём {usd(vol)} · волатильность {volat * 100:.3f}%")
+            if doc:
+                lines.append(f"   Пороги: {checks_line(doc)}")
+        if not any_targets:
+            return f"<b>{html.escape(pair)}</b> нет ни на споте, ни на фьючерсах ни одной биржи", None
+        return "\n".join(lines), None if tracked_all else kb([[(f"➕ Следить за {pair}", f"ad|{pair}")]])
 
     async def screen_settings(self) -> Screen:
         s = await self.store.load_settings()
@@ -429,16 +487,22 @@ class VolumeBot:
         return text, kb([[("⛔️ Выключить бота" if s["global_tracking"] else "✅ Включить бота", "Sg")],
                          [("⏱ Пауза между алертами", "Scd"), ("🔢 Лимит пар", "Smx")]])
 
-    async def screen_delete(self, pair: str) -> Screen:
-        if not await self.store.get_token(pair):
-            return f"{html.escape(pair)} нет в списке", None
-        return f"🗑 Перестать следить за <b>{html.escape(pair)}</b>?", kb([[("🗑 Да, удалить", f"DL|{pair}"), ("← Назад", f"pm|{pair}")]])
+    async def screen_delete(self, key: str) -> Screen:
+        pair, market = split_key(key)
+        name = f"<b>{html.escape(pair)}</b> · {MARKET_LABEL[market]}"
+        if not await self.store.get_token(key):
+            return f"{name}: нет в списке", None
+        return f"🗑 Перестать следить за {name}?", kb([[("🗑 Да, удалить", f"DL|{key}"), ("← Назад", f"pm|{key}")]])
 
-    async def pick(self, kind: str, title: str) -> Screen:
-        tokens = sorted(await self.store.load_tokens())
-        if not tokens:
+    async def pick(self, kind: str, title: str, keys: Optional[List[str]] = None) -> Screen:
+        keys = sorted(keys if keys is not None else await self.store.load_tokens())
+        if not keys:
             return "Пар нет. Добавьте: <code>/add BTCUSDT</code>", None
-        return title, kb(rows([(t, f"{kind}|{t}") for t in tokens], 3) + [[CANCEL]])
+        labels = [(f"{split_key(k)[0]} · {MARKET_SHORT[split_key(k)[1]]}" if split_key(k) else k, f"{kind}|{k}") for k in keys]
+        return title, kb(rows(labels, 2) + [[CANCEL]])
+
+    async def keys_for(self, pair: str) -> List[str]:
+        return [make_key(pair, m) for m in MARKETS if await self.store.get_token(make_key(pair, m))]
 
     # --- ввод значений
     PROMPTS = {
@@ -460,7 +524,7 @@ class VolumeBot:
     async def handle_input(self, what: tuple, text: str, chat_id: str) -> Screen:
         kind = what[0]
         if kind == "pair":
-            return await self.start_draft(text.strip().upper().lstrip("$"))
+            return await self.market_choice(text.strip().upper().lstrip("$"))
         did = what[1]
         d = self._draft(did)
         if not d:
@@ -471,7 +535,7 @@ class VolumeBot:
             if not TICKER_RE.fullmatch(ticker):
                 self.awaiting[chat_id] = (what, self.clock())
                 return "Некорректный тикер. Пример: <code>UBTC</code> или <code>BTC-USDT</code>", force_reply(ticker[:20])
-            if not await self.candles_check(ex, ticker):
+            if not await self.candles_check(ex, ticker, d.market):
                 self.awaiting[chat_id] = (what, self.clock())
                 return (f"{ex} не отдаёт свечи по <code>{html.escape(ticker)}</code>. Проверьте тикер и пришлите ещё раз",
                         force_reply("тикер"))
@@ -503,19 +567,22 @@ class VolumeBot:
             return [self._pair_error(arg)]
         if cmd == "add":
             if arg:
-                return [await self.start_draft(arg)]
+                return [await self.market_choice(arg)]
             self.awaiting[chat_id] = (("pair",), self.clock())
             return [("➕ За какой парой следить? Полная пара, например <code>BTCUSDT</code> или <code>BTCUSDC</code>",
                      force_reply("BTCUSDT"))]
-        if cmd == "edit":
-            if arg:
-                doc = await self.store.get_token(arg)
-                if not doc:
-                    return [(f"{html.escape(arg)} нет в списке. Добавьте: <code>/add {html.escape(arg)}</code>", None)]
-                return [await self.card(self._new_id(Draft.from_doc(arg, doc)))]
-            return [await self.pick("ed", "✏️ Какую пару изменить?")]
-        if cmd == "delete":
-            return [await self.screen_delete(arg) if arg else await self.pick("dl", "🗑 Какую пару убрать?")]
+        if cmd in ("edit", "delete"):
+            kind, title = ("ed", "✏️ Какую пару изменить?") if cmd == "edit" else ("dl", "🗑 Какую пару убрать?")
+            if not arg:
+                return [await self.pick(kind, title)]
+            keys = await self.keys_for(arg)
+            if not keys:
+                return [(f"{html.escape(arg)} нет в списке. Добавьте: <code>/add {html.escape(arg)}</code>", None)]
+            if len(keys) > 1:
+                return [await self.pick(kind, title, keys)]
+            if cmd == "delete":
+                return [await self.screen_delete(keys[0])]
+            return [await self.card(self._new_id(Draft.from_doc(keys[0], await self.store.get_token(keys[0]))))]
         if cmd == "list":
             return [await self.screen_list()]
         if cmd == "check":
@@ -593,28 +660,35 @@ class VolumeBot:
                 await self.api.reply(chat_id, f"✏️ <b>{html.escape(d.pair)}</b>: {prompt}", force_reply(placeholder))
                 return None
             return STALE, None
-        pair = args[0] if args else ""
+        arg = args[0] if args else ""
         if kind == "L":
             return await self.screen_list()
-        if kind in ("ed", "dl", "DL", "ps", "ad", "pm"):
-            if not self._pair_ok(pair):
+        if kind == "ad":
+            return await self.market_choice(arg) if self._pair_ok(arg) else (STALE, None)
+        if kind == "mk":
+            if not self._pair_ok(arg) or len(args) != 2 or args[1] not in MARKETS:
                 return STALE, None
+            return await self.start_draft(arg, args[1])
+        if kind in ("ed", "dl", "DL", "ps", "pm"):
+            if not split_key(arg):
+                return STALE, None
+            key = arg
+            pair, market = split_key(key)
+            name = f"{html.escape(pair)} · {MARKET_SHORT[market]}"
             if kind == "pm":
-                return await self.screen_pair_menu(pair)
-            if kind == "ad":
-                return await self.start_draft(pair)
+                return await self.screen_pair_menu(key)
             if kind == "ed":
-                doc = await self.store.get_token(pair)
-                return await self.card(self._new_id(Draft.from_doc(pair, doc))) if doc else (f"{html.escape(pair)} нет в списке", None)
+                doc = await self.store.get_token(key)
+                return await self.card(self._new_id(Draft.from_doc(key, doc))) if doc else (f"{name}: нет в списке", None)
             if kind == "dl":
-                return await self.screen_delete(pair)
+                return await self.screen_delete(key)
             if kind == "DL":
-                deleted = await self.store.delete_token(pair)
-                return (f"🗑 {html.escape(pair)} больше не отслеживается" if deleted else f"{html.escape(pair)} нет в списке"), None
-            doc = await self.store.get_token(pair)
+                deleted = await self.store.delete_token(key)
+                return (f"🗑 {name} больше не отслеживается" if deleted else f"{name}: нет в списке"), None
+            doc = await self.store.get_token(key)
             if doc:
-                await self.store.set_paused(pair, not doc.get("paused"))
-            return await self.screen_pair_menu(pair)
+                await self.store.set_paused(key, not doc.get("paused"))
+            return await self.screen_pair_menu(key)
         if kind == "S":
             return await self.screen_settings()
         if kind == "Sg":
