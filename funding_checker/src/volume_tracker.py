@@ -15,11 +15,20 @@ from utils.exchanges import get_exchange_api, ExchangeAPI
 from utils.telegram import TelegramManager
 
 # Load variables from .env file
-load_dotenv()
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../.env'))
 
 MONGO_URI = os.getenv("MONGO_URI")
 DB_NAME = os.getenv("MONGO_DB_NAME_VOLUME_TRACKER", "volume_tracker")
 COLLECTION_NAME = os.getenv("MONGO_COLLECTION_NAME_VOLUME_TRACKER", "volume_tracker_collection")
+TOKENS_COLLECTION = "volume_tracker_tokens"   # по документу на пару (_id = "BTCUSDT"), пишет бот
+SETTINGS_ID = "settings"                      # общий документ настроек в COLLECTION_NAME
+
+DEFAULT_SETTINGS = {
+    "global_tracking": True,
+    "anomaly_cooldown_min": 5,        # «аномальный объём» по паре на бирже — не чаще раза в N минут (1 = каждую минуту)
+    "max_symbols_per_exchange": 30,   # сколько пар на бирже проверяется за проход
+}
+_SETTINGS: Dict[str, Any] = dict(DEFAULT_SETTINGS)
 
 # Telegram bot configuration
 TOKEN = os.getenv("VOLUME_TRACKER_TOKEN")
@@ -85,61 +94,95 @@ async def get_all_exchanges_config_from_mongo() -> List[Dict]:
             return results
         return []
 
+def parse_settings(doc: Optional[Dict]) -> Dict[str, Any]:
+    doc = doc or {}
+    out = dict(DEFAULT_SETTINGS)
+    out["global_tracking"] = doc.get("global_tracking", True) is not False
+    for key in ("anomaly_cooldown_min", "max_symbols_per_exchange"):
+        try:
+            value = int(doc.get(key, DEFAULT_SETTINGS[key]))
+            if value >= 1:
+                out[key] = value
+        except (TypeError, ValueError):
+            logger.warning(f"Некорректное значение {key}={doc.get(key)!r} в настройках — беру {DEFAULT_SETTINGS[key]}")
+    return out
+
+def legacy_token_config(pair: str, doc: Dict) -> Dict:
+    """Документ токена из volume_tracker_tokens → словарь в прежнем формате, который читают проверки ниже."""
+    volume = doc.get("volume") or {}
+    green = doc.get("green") or {}
+    quiet = doc.get("quiet") or {}
+    trades = doc.get("trades") or {}
+    token = {
+        "symbol": pair,
+        "enabled": True,
+        "volume_enabled": bool(volume.get("enabled")),
+        "minute_volume": float(volume.get("min_usd") or 0),
+        "volatility": float(volume.get("max_volatility") or 0),
+    }
+    for ex, sym in (doc.get("symbols") or {}).items():
+        if sym:
+            token[f"{ex.lower()}_symbol"] = sym
+    count = int(green.get("count") or 0)
+    if green.get("enabled") and count > 0:
+        token["green_candles"] = {"count": count,
+                                  "volatility_thresholds": [float(green.get("max_volatility") or 0)] * count}
+    if quiet.get("enabled") and quiet.get("max_volatility"):
+        token["volty_handels"] = float(quiet["max_volatility"])
+    if trades.get("enabled") and trades.get("range"):
+        token["tokens_transactions"] = trades["range"]
+    return token
+
+def build_exchange_configs(tokens: Dict[str, Dict]) -> List[Dict]:
+    """Токены → список «биржа + её токены» (формат, с которым работают мониторы бирж). Пауза — пропуск."""
+    exchange_tokens: Dict[str, List[Dict]] = {}
+    for pair, doc in sorted(tokens.items()):
+        if doc.get("paused"):
+            continue
+        cfg = legacy_token_config(pair, doc)
+        for ex in doc.get("exchanges") or []:
+            exchange_tokens.setdefault(ex.lower().strip(), []).append(cfg)
+    return [{"exchange": ex, "global_tracking": True, "tokens": toks} for ex, toks in exchange_tokens.items()]
+
 def _fetch_exchanges_config_from_mongo() -> Optional[List[Dict]]:
-    """Читает конфиги из Mongo и группирует токены по биржам. None — при ошибке (не кэшируется)."""
+    """Читает настройки и токены из Mongo и группирует токены по биржам. None — при ошибке (не кэшируется)."""
+    global _SETTINGS
     try:
-        collection = _get_mongo_client()[DB_NAME][COLLECTION_NAME]
-        docs = list(collection.find({"global_tracking": True}))
-
-        exchange_tokens = {}
-        for doc in docs:
-            tokens = doc.get("tokens", [])
-            doc_exchanges = doc.get("exchange", doc.get("exchanges", "bybit"))
-            if isinstance(doc_exchanges, str):
-                doc_exchanges = [doc_exchanges]
-                
-            for token in tokens:
-                if isinstance(token, str):
-                    token_exchanges = doc_exchanges
-                else:
-                    token_exchanges = token.get("exchanges", doc_exchanges)
-                    if isinstance(token_exchanges, str):
-                        token_exchanges = [token_exchanges]
-                
-                for ex in token_exchanges:
-                    ex_clean = ex.lower().strip()
-                    if ex_clean not in exchange_tokens:
-                        exchange_tokens[ex_clean] = []
-                    exchange_tokens[ex_clean].append(token)
-                    
-        results = []
-        for ex, tokens in exchange_tokens.items():
-            results.append({
-                "exchange": ex,
-                "global_tracking": True,
-                "tokens": tokens
-            })
-
-        return results
+        db = _get_mongo_client()[DB_NAME]
+        _SETTINGS = parse_settings(db[COLLECTION_NAME].find_one({"_id": SETTINGS_ID}))
+        if not _SETTINGS["global_tracking"]:
+            return []
+        tokens = {str(d.pop("_id")).upper(): d for d in db[TOKENS_COLLECTION].find({})}
+        return build_exchange_configs(tokens)
     except Exception as e:
         logger.error(f"Error fetching configs from Mongo: {e}")
         return None
 
+QUOTES = ("FDUSD", "USDT", "USDC", "USDE", "BUSD", "TUSD", "EUR", "TRY", "BTC", "ETH", "BNB")
+
+def split_pair(symbol: str) -> Optional[Tuple[str, str]]:
+    """BTCUSDT → (BTC, USDT). None — котируемая валюта не распознана."""
+    for quote in sorted(QUOTES, key=len, reverse=True):
+        if symbol.endswith(quote) and len(symbol) > len(quote):
+            return symbol[:-len(quote)], quote
+    return None
+
 def format_symbol_for_exchange(symbol: str, exchange: str) -> str:
+    """Полная пара (BTCUSDT, BTCUSDC) → формат биржи: OKX/BingX — BTC-USDT, Gate — BTC_USDT, Hyperliquid — BTC."""
     if not symbol: return symbol
     exchange = exchange.lower().strip()
-    # OKX and BingX common format: EDGE-USDT
+    if "-" in symbol or "_" in symbol:
+        return symbol            # уже в формате биржи (например, свой тикер для биржи)
+    parts = split_pair(symbol)
+    if not parts:
+        return symbol
+    base, quote = parts
     if exchange in ["okx", "bingx"]:
-        if "USDT" in symbol and "-" not in symbol:
-            return symbol.replace("USDT", "-USDT")
-    # Gate uses underscore: EDGE_USDT
+        return f"{base}-{quote}"
     if exchange == "gate":
-        if "USDT" in symbol and "_" not in symbol:
-            return symbol.replace("USDT", "_USDT")
-    # Hyperliquid Spot uses just the base name: EDGE
+        return f"{base}_{quote}"
     if exchange == "hyperliquid":
-        if "USDT" in symbol:
-            return symbol.replace("USDT", "")
+        return base
     return symbol
 
 def get_watchlist_for_exchange(exchange_doc: Dict) -> List[str]:
@@ -156,7 +199,9 @@ def get_watchlist_for_exchange(exchange_doc: Dict) -> List[str]:
                 enabled = t.get("enabled", True)
             
             if symbol and enabled:
-                formatted = format_symbol_for_exchange(symbol, exchange)
+                # свой тикер для биржи ({биржа}_symbol) — уже в формате биржи, не переформатируем
+                own = not isinstance(t, str) and t.get(f"{exchange}_symbol")
+                formatted = symbol if own else format_symbol_for_exchange(symbol, exchange)
                 if formatted:
                     result.append(formatted)
     return result
@@ -170,14 +215,16 @@ def get_token_config_for_exchange(exchange_doc: Dict) -> Dict:
             if isinstance(token, str):
                 continue
             else:
-                raw_symbol = token.get(f"{exchange}_symbol", token.get("symbol"))
-                symbol = format_symbol_for_exchange(raw_symbol, exchange)
+                own_symbol = token.get(f"{exchange}_symbol")
+                raw_symbol = own_symbol or token.get("symbol")
+                symbol = own_symbol or format_symbol_for_exchange(raw_symbol, exchange)
                 
                 enabled = token.get("enabled", True)
                 if symbol and enabled:
                     config = {
                         "minute_volume": token.get("minute_volume", 0),
                         "volatility": token.get("volatility", 0.0),
+                        "volume_enabled": token.get("volume_enabled", True),
                         "enabled": enabled
                     }
                     
@@ -439,7 +486,7 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
                     logger.warning(f"[{api.exchange_name.upper()}] get_available_symbols returned empty. Falling back to watchlist.")
                     avail_symbols = set(watchlist)
             
-            filtered = [s for s in watchlist if s in avail_symbols][:30]
+            filtered = [s for s in watchlist if s in avail_symbols][:_SETTINGS["max_symbols_per_exchange"]]
             if not filtered:
                 logger.warning(f"[{api.exchange_name.upper()}] No symbols from watchlist found in available symbols.")
                 await asyncio.sleep(60)
@@ -479,7 +526,14 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
                         logger.warning(f"[{api.exchange_name.upper()}] {symbol}: No candle found for target minute {time.strftime('%Y-%m-%d %H:%M', time.gmtime(min_start))}")
                         continue
   
+                    if not cfg.get("volume_enabled", True):
+                        continue
                     if (min_vol > cfg["minute_volume"]) and (volatility is not None and volatility <= cfg["volatility"]):
+                        # Антиспам: по паре на бирже — не чаще раза в anomaly_cooldown_min минут (1 = каждую минуту)
+                        cooldown_key = f"{api.exchange_name}_anomaly_{symbol}"
+                        if get_cached_data(cooldown_key, _api_cache) is not None:
+                            logger.info(f"[{api.exchange_name.upper()}] {symbol}: аномалия, но пауза между алертами ещё идёт")
+                            continue
                         msg = f"🚨 [{api.exchange_name.upper()}] АНОМАЛЬНАЯ АКТИВНОСТЬ!\n\n"
                         msg += f"{symbol}: объем за минуту {time.strftime('%Y-%m-%d %H:%M', time.gmtime(min_start))} = {min_vol:.2f} $\n"
                         
@@ -488,11 +542,16 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
                         
                         msg += f"волатильность: {volty_str} [Пороги: объем>{cfg['minute_volume']}$, волат<={threshold_str}]"
                         logger.info(f"MATCH! Sending Telegram alert for {symbol} on {api.exchange_name}")
+                        delivered = False
                         for chat_id in CHAT_IDS:
                             try:
-                                if bot: await bot.send_message(chat_id=chat_id, text=msg)
+                                if bot:
+                                    await bot.send_message(chat_id=chat_id, text=msg)
+                                    delivered = True
                             except Exception as te:
                                 logger.error(f"Telegram error: {te}")
+                        if delivered:   # пауза — только после реальной доставки, иначе алерт потеряется
+                            set_cache_data(cooldown_key, True, _SETTINGS["anomaly_cooldown_min"] * 60 - 5, _api_cache)
                     else:
                         volty_val = f"{volatility:.4%}" if volatility is not None else "N/A"
                         logger.info(f"[{api.exchange_name.upper()}] {symbol}: Vol={min_vol:.2f}$ (need >{cfg['minute_volume']}$), Volty={volty_val} (need <={cfg['volatility']:.4%})")
@@ -549,7 +608,8 @@ async def run_all_exchange_monitors():
         await asyncio.sleep(60)
 
 async def run_volume_tracker():
-    await run_all_exchange_monitors()
+    from volume_bot import run_volume_bot      # здесь, а не наверху: volume_bot импортирует этот модуль
+    await asyncio.gather(run_all_exchange_monitors(), run_volume_bot())
 
 if __name__ == "__main__":
     asyncio.run(run_volume_tracker())

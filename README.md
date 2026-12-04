@@ -27,7 +27,7 @@
 
 | Модуль | Что делает | Статус |
 |---|---|---|
-| `volume_tracker.py` | Аномальные минутные объёмы, серии зелёных свечей, волатильность, пачки мелких сделок | ✅ работает |
+| `volume_tracker.py` + `volume_bot.py` | Аномальные минутные объёмы, серии зелёных свечей, затишье, пачки сделок. Пары и проверки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
 | `telegram_tracker.py` | User-аккаунты Telegram (Telethon) слушают сообщения от заданных отправителей и пересылают алерт ботом | ✅ работает |
 | `earn_tracker.py` | Сводки утром и вечером: топ разниц ставок Simple Earn между Binance, Bybit и OKX. Позиции Earn + шорт-хедж (`/add`, биржи кнопками): алерты по чистой доходности и фандингу | ✅ работает |
 | `funding_monitor.py` | Фандинг пробил порог (ниже минусового или выше плюсового) перед расчётом. Токены и настройки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
@@ -79,6 +79,7 @@ MONGO_DB_NAME_EARN_TRACKER=...        MONGO_COLLECTION_NAME_EARN_TRACKER=...
 
 # Токены ботов и чаты для алертов
 VOLUME_TRACKER_TOKEN=...              VOLUME_TRACKER_CHAT_IDS=-100...,-100...
+VOLUME_TRACKER_ADMIN_IDS=123...       # кто может управлять volume-ботом (Telegram ID)
 TELEGRAM_TRACKER_BOT_TOKEN=...        TELEGRAM_TRACKER_CHAT_IDS=123...,456...
 EARN_TRACKER_BOT_TOKEN=...            EARN_TRACKER_CHAT_IDS=123...
 FUNDING_BOT_TOKEN=...
@@ -100,33 +101,40 @@ TELEGRAM_CHAT_ID=123...,-100...       # чаты для алертов фанд�
 
 ### 📈 Volume Tracker
 
-Один документ может описывать одну или несколько бирж.
+Свой бот `VOLUME_TRACKER_TOKEN`: алерты — в `VOLUME_TRACKER_CHAT_IDS`, управлять может только `VOLUME_TRACKER_ADMIN_IDS`
+(ваш Telegram ID; удобнее в личке с ботом). Пары — **только полные**: `BTCUSDT`, `BTCUSDC`.
 
-```json
-{
-  "global_tracking": true,
-  "exchange": ["bybit", "okx"],        // строка "bybit" или список бирж
-  "tokens": [
-    {
-      "symbol": "BTCUSDT",             // стандартный тикер
-      "bybit_symbol": "BTCUSDT",       // опционально: свой тикер для конкретной биржи
-      "enabled": true,
-      "minute_volume": 1000,           // порог объёма в $ за 1 минуту
-      "volatility": 0.01,              // порог волатильности (0.01 = 1%)
-      "volty_handels": 0.003,          // порог низкой волатильности (на 3-х свечах)
-      "tokens_transactions": "100-500",// искать сделки с таким кол-вом токенов
-      "green_candles": {
-        "count": 5,
-        "volatility_thresholds": [0.001, 0.001, 0.001, 0.001, 0.001]
-      }
-    }
-  ]
-}
+```
+/add ПАРА     — карточка: [🏦 Биржи] [🚨 Объём] [🟢 Свечи] [📉 Затишье] [💰 Сделки] [📋 Как у…] → [✅ Сохранить]
+/edit         — изменить пару (выбор кнопкой)
+/delete       — перестать следить (с подтверждением)
+/list         — пары и их проверки, кнопки ✏️ / ⏸ пауза / 🗑
+/check ПАРА   — объём и волатильность последней закрытой минуты на биржах
+/settings     — вкл/выкл бота, пауза между алертами 🚨 объёма, сколько пар на биржу проверять
 ```
 
-> [!NOTE]
-> **Bybit Alpha (DEX Pro):** для токенов из Alpha, которые уже залистились на основной Spot (например, BSB, BASED),
-> используйте `symbol` вида `BSBUSDT` и тип данных `exchange` — так данные приходят стабильнее.
+Проверки (раз в минуту, по каждой бирже пары):
+- 🚨 **Объём** — объём минутной свечи больше $X и её волатильность (high−low)/low не выше Y%. Повтор по паре на бирже — не чаще
+  раза в `anomaly_cooldown_min` минут (1 — каждую минуту, как раньше).
+- 🟢 **Свечи** — N закрытых минуток подряд зелёные, у каждой волатильность не выше Z% (одна граница на все свечи).
+- 📉 **Затишье** — 3 закрытые минутки подряд с волатильностью не выше Z% (и не нулевой).
+- 💰 **Сделки** — за 10 минут из последних 50+ сделок 40+ по размеру в диапазоне `от-до` токенов (или число ±5%).
+
+🏦 **Биржи**: при `/add` бот сам проверяет, где есть спот-пара (биржа отдаёт свечи). Если биржа называет пару иначе
+(Bybit Alpha, `UBTC` на Hyperliquid) — «✏️ Свой тикер»: он запрашивается как есть, без переформатирования.
+
+**MongoDB** (база `MONGO_DB_NAME_VOLUME_TRACKER`):
+- `MONGO_COLLECTION_NAME_VOLUME_TRACKER` (сейчас `exchange_configs`) — документ `_id: "settings"`:
+  `{"global_tracking": true, "anomaly_cooldown_min": 5, "max_symbols_per_exchange": 30}`;
+- `volume_tracker_tokens` — по документу на пару (пишет бот):
+  ```json
+  {"_id": "BTCUSDT", "exchanges": ["Binance", "Bybit"], "symbols": {"Hyperliquid": "UBTC"}, "paused": false,
+   "volume": {"enabled": true, "min_usd": 50000, "max_volatility": 0.04},
+   "green":  {"enabled": false, "count": 5, "max_volatility": 0.001},
+   "quiet":  {"enabled": false, "max_volatility": 0.003},
+   "trades": {"enabled": false, "range": "100-500"}}
+  ```
+  Волатильность хранится долей (0.04 = 4%).
 
 ### 💬 Telegram Tracker
 
@@ -291,7 +299,7 @@ mainproject/
 └── funding_checker/
     ├── src/
     │   ├── main.py          # точка входа
-    │   ├── volume_tracker.py, telegram_tracker.py, earn_tracker.py, funding_monitor.py
+    │   ├── volume_tracker.py, volume_bot.py, telegram_tracker.py, earn_tracker.py, funding_monitor.py
     │   ├── setup_accounts.py, test_notification.py
     │   └── utils/
     │       ├── exchanges.py     # ExchangeAPI + адаптеры бирж

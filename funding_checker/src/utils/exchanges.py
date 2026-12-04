@@ -512,8 +512,9 @@ class GateAPI(ExchangeAPI):
         return []
 
     def parse_kline(self, kline):
-        try: # Gate: [ts, volume, close, high, low, open]
-            return float(kline[0]) * 1000, float(kline[5]), float(kline[3]), float(kline[4]), float(kline[2]), float(kline[1])
+        try: # Gate: [ts, объём в котировке (USDT), close, high, low, open, объём в базовой монете, закрыта]
+            # volume — в базовой монете, как у остальных бирж (проверки сами умножают на цену)
+            return float(kline[0]) * 1000, float(kline[5]), float(kline[3]), float(kline[4]), float(kline[2]), float(kline[6])
         except: return None, None, None, None, None, None
 
     def parse_trade(self, trade):
