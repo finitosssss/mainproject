@@ -843,9 +843,13 @@ class EarnTracker:
         kind, args = parts[0], parts[1:]
         if kind == "x":
             return "Отменено", None
+        if kind == "L":
+            return (await self.screen_list(st))[-1]
         token = args[0] if args else ""
         if not TOKEN_RE.fullmatch(token):
             return "Кнопка устарела — начните заново: /add ТОКЕН", None
+        if kind == "pm" and len(args) == 1:
+            return await self.screen_position_menu(token)
         if kind == "e" and len(args) == 1:
             return await self.screen_earn(token, st)
         if kind == "d" and len(args) == 1:
@@ -931,7 +935,7 @@ class EarnTracker:
         t = html.escape(token)
         if not await self._find_position(token):
             return f"{t} нет в позициях", None
-        return f"🗑 Удалить позицию <b>{t}</b>?", _kb([[("🗑 Да, удалить", f"D|{token}"), CANCEL_BTN]])
+        return f"🗑 Удалить позицию <b>{t}</b>?", _kb([[("🗑 Да, удалить", f"D|{token}"), ("← Назад", f"pm|{token}")]])
 
     async def do_delete(self, token: str) -> Screen:
         deleted = await self.store.delete_position(token)
@@ -946,8 +950,18 @@ class EarnTracker:
         if not views:
             return [("Позиций нет. Добавьте: <code>/add ТОКЕН</code>", None)]
         texts = chunk_messages("💼 <b>Ваши позиции</b>", [render_position(v, st) for v in views])
-        buttons = [[(f"✏️ {v.pos.token}", f"e|{v.pos.token}"), (f"🗑 {v.pos.token}", f"d|{v.pos.token}")] for v in views]
-        return [(t, None) for t in texts[:-1]] + [(texts[-1], _kb(buttons))]
+        buttons = [(v.pos.token, f"pm|{v.pos.token}") for v in views]
+        texts[-1] += "\n\n<i>Нажмите на позицию, чтобы изменить биржи или удалить.</i>"
+        return [(t, None) for t in texts[:-1]] + [(texts[-1], _kb(_rows(buttons, 3)))]
+
+    async def screen_position_menu(self, token: str) -> Screen:
+        pos = await self._find_position(token)
+        back = [("← К списку", "L")]
+        if not pos:
+            return f"{html.escape(token)} нет в позициях", _kb([back])
+        await self.refresh_earn(self.settings)
+        v = await self.view(pos, self.settings)
+        return render_position(v, self.settings), _kb([[("✏️ Изменить", f"e|{token}"), ("🗑 Удалить", f"d|{token}")], back])
 
     async def process_update(self, update: dict, started_at: float):
         cb = update.get("callback_query")

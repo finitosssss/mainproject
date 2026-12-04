@@ -381,10 +381,21 @@ class VolumeBot:
             head = f"<b>{html.escape(pair)}</b>" + (" ⏸ на паузе" if doc.get("paused") else "") \
                    + f" · {', '.join(doc.get('exchanges') or []) or 'биржи не выбраны'}"
             blocks.append(f"{head}\n   {checks_line(doc)}")
-            buttons.append([(f"✏️ {pair}", f"ed|{pair}"), (f"{'▶️' if doc.get('paused') else '⏸'} {pair}", f"ps|{pair}"),
-                            (f"🗑 {pair}", f"dl|{pair}")])
+            buttons.append((pair, f"pm|{pair}"))
         head = "📋 <b>Пары</b>" + ("" if settings["global_tracking"] else "\n⛔️ Бот выключен в /settings")
-        return head + "\n\n" + "\n\n".join(blocks), kb(buttons)
+        return (head + "\n\n" + "\n\n".join(blocks) + "\n\n<i>Нажмите на пару, чтобы изменить, поставить на паузу или удалить.</i>",
+                kb(rows(buttons, 3)))
+
+    async def screen_pair_menu(self, pair: str) -> Screen:
+        doc = await self.store.get_token(pair)
+        back = [("← К списку", "L")]
+        if not doc:
+            return f"{html.escape(pair)} нет в списке", kb([back])
+        paused = bool(doc.get("paused"))
+        text = (f"<b>{html.escape(pair)}</b>" + (" ⏸ на паузе" if paused else "")
+                + f" · {', '.join(doc.get('exchanges') or []) or 'биржи не выбраны'}\n{checks_line(doc)}")
+        return text, kb([[("✏️ Изменить", f"ed|{pair}"), ("▶️ Включить" if paused else "⏸ Пауза", f"ps|{pair}"),
+                          ("🗑 Удалить", f"dl|{pair}")], back])
 
     async def screen_check(self, pair: str) -> Screen:
         doc = await self.store.get_token(pair)
@@ -421,7 +432,7 @@ class VolumeBot:
     async def screen_delete(self, pair: str) -> Screen:
         if not await self.store.get_token(pair):
             return f"{html.escape(pair)} нет в списке", None
-        return f"🗑 Перестать следить за <b>{html.escape(pair)}</b>?", kb([[("🗑 Да, убрать", f"DL|{pair}"), CANCEL]])
+        return f"🗑 Перестать следить за <b>{html.escape(pair)}</b>?", kb([[("🗑 Да, удалить", f"DL|{pair}"), ("← Назад", f"pm|{pair}")]])
 
     async def pick(self, kind: str, title: str) -> Screen:
         tokens = sorted(await self.store.load_tokens())
@@ -583,9 +594,13 @@ class VolumeBot:
                 return None
             return STALE, None
         pair = args[0] if args else ""
-        if kind in ("ed", "dl", "DL", "ps", "ad"):
+        if kind == "L":
+            return await self.screen_list()
+        if kind in ("ed", "dl", "DL", "ps", "ad", "pm"):
             if not self._pair_ok(pair):
                 return STALE, None
+            if kind == "pm":
+                return await self.screen_pair_menu(pair)
             if kind == "ad":
                 return await self.start_draft(pair)
             if kind == "ed":
@@ -599,7 +614,7 @@ class VolumeBot:
             doc = await self.store.get_token(pair)
             if doc:
                 await self.store.set_paused(pair, not doc.get("paused"))
-            return await self.screen_list()
+            return await self.screen_pair_menu(pair)
         if kind == "S":
             return await self.screen_settings()
         if kind == "Sg":

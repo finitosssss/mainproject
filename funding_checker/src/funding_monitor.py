@@ -793,10 +793,24 @@ class FundingBot:
             params = f"   {fmt_thr(thr)} ({'ниже' if thr < 0 else 'выше'}) · {fmt_window(doc.get('window_min'))}"
             rates = " · ".join(f"{ex} {fs[ex].rate:+.4f}%" if fs.get(ex) else f"{ex} —" for ex in doc.get("exchanges", []))
             blocks.append(f"{head}\n{params}\n   {rates}")
-            buttons.append([(f"✏️ {t}", f"ed|{t}"), (f"{'▶️' if doc.get('paused') else '⏸'} {t}", f"ps|{t}"),
-                            (f"🗑 {t}", f"dl|{t}")])
+            buttons.append((t, f"tm|{t}"))
         head = "📋 <b>Токены</b>" + ("" if settings["global_tracking"] else "\n⛔️ Бот выключен в /settings")
-        return head + "\n\n" + "\n\n".join(blocks), kb(buttons)
+        return (head + "\n\n" + "\n\n".join(blocks) + "\n\n<i>Нажмите на токен, чтобы изменить, поставить на паузу или удалить.</i>",
+                kb(rows(buttons, 3)))
+
+    async def screen_token_menu(self, token: str) -> Screen:
+        doc = await self.store.get_token(token)
+        back = [("← К списку", "L")]
+        if not doc:
+            return f"{html.escape(token)} нет в списке", kb([back])
+        paused = bool(doc.get("paused"))
+        thr = float(doc.get("threshold") or -0.1)
+        fs = await self.fundings(token)
+        rates = " · ".join(f"{ex} {fs[ex].rate:+.4f}%" if fs.get(ex) else f"{ex} —" for ex in doc.get("exchanges", []))
+        text = (f"<b>{html.escape(token)}</b>" + (" ⏸ на паузе" if paused else "")
+                + f"\n{fmt_thr(thr)} ({'ниже' if thr < 0 else 'выше'}) · {fmt_window(doc.get('window_min'))}\n{rates}")
+        return text, kb([[("✏️ Изменить", f"ed|{token}"), ("▶️ Включить" if paused else "⏸ Пауза", f"ps|{token}"),
+                          ("🗑 Удалить", f"dl|{token}")], back])
 
     async def screen_now(self, token: str) -> Screen:
         fs = await self.fundings(token)
@@ -831,7 +845,7 @@ class FundingBot:
         t = html.escape(token)
         if not await self.store.get_token(token):
             return f"{t} нет в списке", None
-        return f"🗑 Перестать следить за <b>{t}</b>?", kb([[("🗑 Да, убрать", f"DL|{token}"), CANCEL]])
+        return f"🗑 Перестать следить за <b>{t}</b>?", kb([[("🗑 Да, удалить", f"DL|{token}"), ("← Назад", f"tm|{token}")]])
 
     # --- команды
     async def handle_command(self, text: str, chat_id: str) -> List[Screen]:
@@ -904,9 +918,13 @@ class FundingBot:
                                  force_reply("-0.2"))
             return None
         token = args[0] if args else ""
-        if kind in ("ed", "dl", "DL", "ps", "ad"):
+        if kind == "L":
+            return await self.screen_list()
+        if kind in ("ed", "dl", "DL", "ps", "ad", "tm"):
             if not TOKEN_RE.fullmatch(token):
                 return STALE, None
+            if kind == "tm":
+                return await self.screen_token_menu(token)
             if kind == "ed":
                 return await self.edit_draft(token)
             if kind == "dl":
@@ -920,7 +938,7 @@ class FundingBot:
             doc = await self.store.get_token(token)
             if doc:
                 await self.store.set_paused(token, not doc.get("paused"))
-            return await self.screen_list()
+            return await self.screen_token_menu(token)
         if kind == "S":
             return await self.screen_settings()
         if kind == "Sg":
