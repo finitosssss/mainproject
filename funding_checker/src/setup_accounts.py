@@ -1,12 +1,13 @@
-"""CLI: добавить или переавторизовать Telegram-аккаунт для telegram_tracker.
+"""CLI (запасной способ): добавить или переавторизовать Telegram-аккаунт для telegram_tracker.
+Основной способ — команды бота трекера: /add_account, /accounts → 🔄 Перелогинить.
 
 Запуск из funding_checker/:  .venv/bin/python src/setup_accounts.py
 
 Новый аккаунт добавляется по номеру телефона: телефон → код из Telegram → пароль 2FA (если включена).
 api_id/api_hash берутся из приложения, которое уже используют другие аккаунты (самое частое в базе) —
 Telegram разрешает одному приложению много аккаунтов. Телефон в базу не сохраняется, пароль 2FA не отображается.
-Сохраняется только один аккаунт (точечно), остальной документ (цели, другие аккаунты) не перезаписывается.
-После добавления аккаунта нужен перезапуск трекера (деплой) — аккаунты читаются при старте.
+Аккаунты — коллекция tracker_accounts (_id = Telegram ID), цели — tracker_targets.
+Трекер подхватывает новый аккаунт сам в течение минуты, деплой не нужен.
 """
 import os
 import re
@@ -15,7 +16,6 @@ from collections import Counter
 from getpass import getpass
 
 from pymongo import MongoClient
-from bson import ObjectId
 from dotenv import load_dotenv
 from telethon import TelegramClient  # type: ignore
 from telethon.sessions import StringSession  # type: ignore
@@ -24,42 +24,41 @@ load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../.env'))
 
 MONGO_URI = os.getenv("MONGO_URI")
 DB_NAME = "tg_message_tracker"
-COLLECTION_NAME = "message_tracker"
-DOC_ID = ObjectId("6a4a811be926b4579e638081")
+ACCOUNTS_COLLECTION = "tracker_accounts"
+TARGETS_COLLECTION = "tracker_targets"
 
 
-def get_col():
+def get_db():
     if not MONGO_URI:
         raise ValueError("MONGO_URI not found in .env file!")
     client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=10000, socketTimeoutMS=10000)
-    return client, client[DB_NAME][COLLECTION_NAME]
+    return client, client[DB_NAME]
 
 
 def load_config() -> dict:
-    client, col = get_col()
+    client, db = get_db()
     try:
-        config = col.find_one({"_id": DOC_ID})
-        if not config:
-            raise RuntimeError(f"No config document found with _id {DOC_ID} in MongoDB!")
-        return config
+        return {"accounts": sorted(db[ACCOUNTS_COLLECTION].find({}), key=lambda a: str(a.get("name", "")).lower()),
+                "targets": list(db[TARGETS_COLLECTION].find({}))}
     finally:
         client.close()
 
 
 def save_account(index: int, account: dict, is_new: bool):
-    """Точечно: новый аккаунт — $push, существующий — $set accounts.<index>. Цели и другие аккаунты не трогаем."""
-    client, col = get_col()
+    """Сохранить один аккаунт по его Telegram ID (_id). Остальные аккаунты и цели не трогаем."""
+    fields = {k: v for k, v in account.items() if k != "_id"}
+    fields["status"] = "new"            # трекер сам проверит и переведёт в ok
+    client, db = get_db()
     try:
-        if is_new:
-            col.update_one({"_id": DOC_ID}, {"$push": {"accounts": account}})
-        else:
-            col.update_one({"_id": DOC_ID}, {"$set": {f"accounts.{index}": account}})
+        db[ACCOUNTS_COLLECTION].update_one({"_id": int(account["telegram_id"])}, {"$set": fields}, upsert=True)
     finally:
         client.close()
 
 
 def account_user_id(acc: dict):
-    """ID пользователя Telegram: поле telegram_id или число в скобках в имени «Имя (123)»."""
+    """ID пользователя Telegram: _id, поле telegram_id или число в скобках в имени «Имя (123)»."""
+    if isinstance(acc.get("_id"), int):
+        return acc["_id"]
     if acc.get("telegram_id"):
         return int(acc["telegram_id"])
     m = re.search(r"\((\d+)\)\s*$", acc.get("name", ""))
@@ -70,13 +69,13 @@ def show_config(config: dict):
     print("\nБот и чаты для алертов: из .env (TELEGRAM_TRACKER_BOT_TOKEN, TELEGRAM_TRACKER_CHAT_IDS)")
     print("\nЦели (от кого ловим сообщения):")
     for i, t in enumerate(config.get("targets", []), 1):
-        status = "✓" if t.get("is_active", True) else "✗"
+        status = "✗" if t.get("paused") else "✓"
         print(f"  [{status}] {i}. @{t.get('username')} — {t.get('name_label')}")
     print("\nАккаунты (где слушаем):")
     seen = {}
     for i, acc in enumerate(config.get("accounts", []), 1):
         auth = "✓ авторизован" if acc.get("session_string") else "✗ НЕ авторизован"
-        active = "активен" if acc.get("is_active", True) else "выключен"
+        active = "на паузе" if acc.get("paused") else "активен"
         uid = account_user_id(acc)
         dup = f"  ⚠️ дубль позиции {seen[uid]}" if uid and uid in seen else ""
         if uid and uid not in seen:
@@ -147,7 +146,7 @@ async def authorize(config: dict, index: int):
     accounts = config.get("accounts", [])
     is_new = index == len(accounts)
     if is_new:
-        acc = {"name": "", "api_id": None, "api_hash": "", "session_string": "", "is_active": True}
+        acc = {"name": "", "api_id": None, "api_hash": "", "session_string": "", "paused": False}
         print("\n--- Новый аккаунт ---")
     else:
         acc = dict(accounts[index])
@@ -172,14 +171,14 @@ async def authorize(config: dict, index: int):
         print(f"\n⚠️ Этот аккаунт уже есть в позиции {dup + 1}: {accounts[dup].get('name')}")
         choice = input("1 — обновить сессию там (рекомендуется), 2 — всё равно добавить ещё одну запись, 3 — отмена: ").strip()
         if choice == "1":
-            acc["is_active"] = accounts[dup].get("is_active", True)
+            acc["paused"] = accounts[dup].get("paused", False)
             index, is_new = dup, False
         elif choice != "2":
             print("Отменено, ничего не сохранено.")
             return
 
     save_account(index, acc, is_new)
-    print(f"Сохранено в MongoDB: {acc['name']}. Чтобы трекер начал слушать аккаунт, нужен перезапуск (деплой).")
+    print(f"Сохранено в MongoDB: {acc['name']}. Трекер начнёт слушать аккаунт в течение минуты.")
 
 
 async def main():

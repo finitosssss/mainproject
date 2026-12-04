@@ -28,13 +28,13 @@
 | Модуль | Что делает | Статус |
 |---|---|---|
 | `volume_tracker.py` + `volume_bot.py` | Аномальные минутные объёмы; по выбору для каждой пары — серии зелёных свечей и затишье. Пары и проверки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
-| `telegram_tracker.py` | User-аккаунты Telegram (Telethon) слушают сообщения от заданных отправителей и пересылают алерт ботом | ✅ работает |
+| `telegram_tracker.py` + `tracker_bot.py` | User-аккаунты Telegram (Telethon) слушают сообщения от заданных отправителей и пересылают алерт ботом. Аккаунты и отправители — командами бота | ✅ работает |
 | `earn_tracker.py` | Сводки утром и вечером: топ разниц ставок Simple Earn между Binance, Bybit и OKX. Позиции Earn + шорт-хедж (`/add`, биржи кнопками): алерты по чистой доходности и фандингу | ✅ работает |
 | `funding_monitor.py` | Фандинг пробил порог (ниже минусового или выше плюсового) перед расчётом. Токены и настройки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
 
 Вспомогательные скрипты:
 
-- `setup_accounts.py` — интерактивный CLI: добавить Telegram-аккаунт для `telegram_tracker`, войти в него (телефон → код → 2FA) и сохранить `session_string` в MongoDB.
+- `setup_accounts.py` — запасной CLI для `telegram_tracker` (основной способ — `/add_account` в боте): телефон → код → 2FA, сессия сохраняется в `tracker_accounts`.
 - `test_notification.py` — ручная проверка отправки алерта.
 
 **Поддерживаемые биржи** (`utils/exchanges.py`, фабрика `get_exchange_api()`):
@@ -138,33 +138,34 @@ TELEGRAM_CHAT_ID=123...,-100...       # чаты для алертов фанд�
 
 ### 💬 Telegram Tracker
 
-База `tg_message_tracker`, коллекция `message_tracker`, **один** документ с фиксированным `_id` (константа `DOC_ID` в `telegram_tracker.py`).
-Список целей перечитывается каждые 60 секунд.
+Ваши Telegram-аккаунты (Telethon, user-сессии) слушают входящие сообщения от заданных отправителей,
+алерт «🔔 Telegram Alert / Куда пришло / Отправитель / Сообщение» приходит ботом `TELEGRAM_TRACKER_BOT_TOKEN`
+в `TELEGRAM_TRACKER_CHAT_IDS`. Управлять ботом может только владелец (те же ID).
 
-```json
-{
-  "accounts": [                         // Telegram-аккаунты, которые «слушают» входящие
-    {
-      "name": "Основной",               // подпись в алерте («Куда пришло»)
-      "api_id": 123456,                 // с my.telegram.org
-      "api_hash": "…",
-      "session_string": "…",            // заполняет setup_accounts.py
-      "is_active": true
-    }
-  ],
-  "targets": [                          // от кого ловить сообщения
-    {
-      "username": "someone",            // без @
-      "telegram_id": 111222333,         // опционально: подставится сам при первом сообщении
-      "name_label": "Партнёр",          // подпись отправителя в алерте
-      "is_active": true
-    }
-  ]
-}
+```
+/accounts     — аккаунты: ✅ работает / ⛔ отключился / ⏸ пауза, номер …XXXX; по нажатию — 🔄 Перелогинить / ⏸ / 🗑
+/add_account  — подключить аккаунт: номер → код из Telegram (ввести С ПРОБЕЛАМИ: 1 2 3 4 5) → пароль 2FA
+/targets      — от кого ловим сообщения; по нажатию — ✏️ подпись / ⏸ / 🗑
+/add_target   — добавить отправителя по @нику (ID найдётся через один из аккаунтов)
+/status       — сводка
+/cancel       — отменить ввод
 ```
 
-Аккаунты добавляются только через `setup_accounts.py` — вручную `session_string` не вписывать.
-Помимо подписки на новые сообщения бот раз в минуту опрашивает диалоги с целями как запасной канал.
+- Код входа вводится с пробелами: Telegram блокирует вход, если код отправить в Telegram-чат как есть.
+  Сообщения с кодом и паролем 2FA бот удаляет сразу.
+- Новые, перелогиненные, удалённые и поставленные на паузу аккаунты подхватываются в течение минуты — без деплоя.
+- Если сессия умерла (вышли из устройства, аккаунт удалён, вход из двух мест) — бот один раз пишет
+  «⚠️ … отключился — перелогиньте», после перелогина — «✅ снова подключён».
+- На каждый аккаунт: мгновенный обработчик новых сообщений + запасной опрос раз в минуту (личка с каждой целью)
+  и проверка связи. Сообщения, пришедшие пока трекер не работал, не догоняются.
+
+**MongoDB** (база `tg_message_tracker`):
+- `tracker_accounts` — по документу на аккаунт, `_id` = Telegram ID: `name`, `api_id`, `api_hash`, `session_string`,
+  `paused`, `status`, `phone_tail`, `checked_at`. `session_string` и `api_hash` — полный доступ к аккаунту, руками не трогать и никуда не копировать;
+- `tracker_targets` — по документу на отправителя, `_id` = ник в нижнем регистре: `username`, `name_label`, `telegram_id`, `paused`;
+- `message_tracker` → `{_id: "settings", global_tracking: true}`.
+
+Запасной способ подключить аккаунт — `setup_accounts.py` (телефон → код → 2FA в терминале).
 
 ### 💰 Earn Tracker
 
@@ -299,7 +300,7 @@ mainproject/
 └── funding_checker/
     ├── src/
     │   ├── main.py          # точка входа
-    │   ├── volume_tracker.py, volume_bot.py, telegram_tracker.py, earn_tracker.py, funding_monitor.py
+    │   ├── volume_tracker.py, volume_bot.py, telegram_tracker.py, tracker_bot.py, earn_tracker.py, funding_monitor.py
     │   ├── setup_accounts.py, test_notification.py
     │   └── utils/
     │       ├── exchanges.py     # ExchangeAPI + адаптеры бирж
