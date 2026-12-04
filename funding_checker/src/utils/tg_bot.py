@@ -75,6 +75,18 @@ class BotApi:
         except Exception as e:
             logger.warning(f"{self.name}: answerCallbackQuery: {self.clean(e)}")
 
+    async def download(self, file_id: str) -> bytes:
+        """Скачать файл, присланный боту (лимит Bot API — 20 МБ)."""
+        info = await self.call("getFile", file_id=file_id)
+        session = await SessionManager.get_session()
+        try:
+            async with session.get(f"https://api.telegram.org/file/bot{self.token}/{info['file_path']}") as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"download HTTP {resp.status}")
+                return await resp.read()
+        except Exception as e:
+            raise RuntimeError(self.clean(e)) from None
+
     async def set_commands(self, commands: List[dict]):
         try:
             await self.call("setMyCommands", commands=commands)

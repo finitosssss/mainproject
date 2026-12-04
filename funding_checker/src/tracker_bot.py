@@ -1,5 +1,7 @@
 """Команды бота telegram_tracker: аккаунты (вход по номеру → код → 2FA прямо в боте) и цели — кнопками.
 
+Ответ на алерт: «↩️ Ответить» под алертом или «Ответить» (свайп) на сам алерт → текст, фото или файл уходит
+обычным новым сообщением с аккаунта, куда пришло сообщение, его отправителю; под подтверждением — «🗑 Удалить».
 Управлять может только владелец (TELEGRAM_TRACKER_CHAT_IDS). Код входа нужно вводить с пробелами
 («1 2 3 4 5»): Telegram блокирует вход, если код отправлен в Telegram-чат как есть. Сообщение с паролем 2FA
 бот сразу удаляет. Новые/перелогиненные аккаунты начинают слушаться без деплоя.
@@ -25,6 +27,7 @@ AWAIT_SEC = 600
 USERNAME_RE = re.compile(r"[A-Za-z0-9_]{4,32}")
 CANCEL = ("✖ Отмена", "x")
 STALE = "Кнопка устарела — откройте список заново: /accounts или /targets"
+MAX_FILE_BYTES = 20 * 1024 * 1024          # лимит скачивания файлов через Bot API
 
 CMD_ALIASES = {
     "accounts": "accounts", "аккаунты": "accounts",
@@ -204,6 +207,29 @@ class TrackerBot:
             logger.warning(f"Tracker bot: не удалось удалить сообщение: {self.api.clean(e) if hasattr(self.api, 'clean') else e}")
             return False
 
+    # ---------- ответ на алерт
+    async def do_reply(self, alert: dict, msg: dict) -> Screen:
+        who = f"<b>{html.escape(alert.get('account_name', '?'))}</b> → <b>{html.escape(alert.get('label', '?'))}</b>"
+        photo, doc = msg.get("photo"), msg.get("document")
+        if photo or doc:
+            f = doc or photo[-1]
+            if (f.get("file_size") or 0) > MAX_FILE_BYTES:
+                return "⚠️ Файл больше 20 МБ — бот не может его переслать. Отправьте из самого аккаунта.", None
+            try:
+                data = await self.api.download(f["file_id"])
+            except Exception as e:
+                return f"⚠️ Не удалось получить файл: {html.escape(str(e))}", None
+            mid, err = await self.tracker.send_reply(alert, text=msg.get("caption"), file=data,
+                                                     file_name=(doc or {}).get("file_name") or "photo.jpg",
+                                                     as_document=bool(doc))
+        elif msg.get("text"):
+            mid, err = await self.tracker.send_reply(alert, text=msg["text"])
+        else:
+            return "Ответить можно текстом, фото или файлом.", None
+        if err:
+            return f"⚠️ Не отправлено ({who}): {html.escape(err)}", None
+        return f"✅ Отправлено от {who}", kb([[("🗑 Удалить отправленное", f"rx|{alert['_id']}|{mid}")]])
+
     # ---------- экраны аккаунтов
     async def screen_accounts(self) -> Screen:
         accounts = sorted(await self.store.load_accounts(), key=lambda a: a.get("name", "").lower())
@@ -362,6 +388,24 @@ class TrackerBot:
         if kind == "x":
             await self.drop_login(chat_id)
             return "Отменено", None
+        if kind == "rp":
+            alert = await self.store.get_alert(arg)
+            if not alert:
+                await self.api.reply(chat_id, "Этот алерт старше 7 дней — ответить из бота уже нельзя, только из самого аккаунта.")
+                return None
+            self.awaiting[chat_id] = ("reply", arg, self.clock())
+            await self.api.reply(chat_id, f"↩️ Ответ <b>{html.escape(alert.get('label', '?'))}</b> от аккаунта "
+                                          f"<b>{html.escape(alert.get('account_name', '?'))}</b> — напишите текст или пришлите фото/файл:",
+                                 force_reply("Ваш ответ"))
+            return None
+        if kind == "rx" and len(parts) == 3 and parts[2].isdigit():
+            alert = await self.store.get_alert(arg)
+            if not alert:
+                return "Алерт устарел — удалить можно только из самого аккаунта", None
+            err = await self.tracker.delete_reply(alert, int(parts[2]))
+            if err:
+                return f"⚠️ Не удалось удалить: {html.escape(err)}", kb([[("🗑 Удалить отправленное", data)]])
+            return f"🗑 Ответ удалён у <b>{html.escape(alert.get('label', '?'))}</b>", None
         if kind == "AL":
             return await self.screen_accounts()
         if kind == "TL":
@@ -439,10 +483,26 @@ class TrackerBot:
                 await self.api.edit(chat_id, msg.get("message_id"), *screen)
             return
         text = msg.get("text") or ""
-        if not text or msg.get("date", 0) < started_at - 60:
+        if msg.get("date", 0) < started_at - 60:
             return
         try:
-            replies = await self.handle_text(text, chat_id, msg.get("message_id"))
+            # ответ на алерт: свайп «Ответить» на сам алерт или после кнопки «↩️ Ответить»
+            alert = None
+            reply_to = (msg.get("reply_to_message") or {}).get("message_id")
+            if reply_to:
+                alert = await self.store.find_alert_by_message(chat_id, reply_to)
+            waiting = self.awaiting.get(chat_id)
+            if not alert and waiting and waiting[0] == "reply" and not text.startswith("/") \
+                    and self.clock() - waiting[-1] < AWAIT_SEC:
+                self.awaiting.pop(chat_id, None)
+                alert = await self.store.get_alert(waiting[1])
+            if alert:
+                self.awaiting.pop(chat_id, None)
+                replies = [await self.do_reply(alert, msg)]
+            elif not text:
+                return
+            else:
+                replies = await self.handle_text(text, chat_id, msg.get("message_id"))
         except Exception as e:
             logger.exception(f"Tracker bot: ошибка: {e}")
             await self.drop_login(chat_id)

@@ -6,6 +6,7 @@
                      phone_tail (последние 4 цифры), checked_at;
   tracker_targets  — по документу на цель (_id = username в нижнем регистре): username, name_label,
                      telegram_id, paused;
+  tracker_alerts   — связка «алерт в боте → аккаунт и отправитель» для ответа прямо из бота (7 дней);
   message_tracker  — документ {_id: "settings"}: global_tracking.
 Аккаунты и цели правятся командами бота (tracker_bot.py). Раз в минуту трекер перечитывает их и сам
 подключает новые аккаунты, отключает удалённые/поставленные на паузу, перезапускает перелогиненные.
@@ -14,11 +15,13 @@
 и последние 5 сообщений в личке с каждой целью). Если сессия умерла (вышли из устройства, аккаунт удалён,
 вход из двух мест) — статус в базу и одно уведомление владельцу «перелогиньте».
 """
+import io
 import os
 import html
 import asyncio
 import logging
-from datetime import datetime, timezone
+import secrets
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional
 
 from pymongo import MongoClient
@@ -36,6 +39,9 @@ MONGO_URI = os.getenv("MONGO_URI")
 DB_NAME = "tg_message_tracker"
 ACCOUNTS_COLLECTION = "tracker_accounts"
 TARGETS_COLLECTION = "tracker_targets"
+ALERTS_COLLECTION = "tracker_alerts"      # алерт → аккаунт и отправитель (для «↩️ Ответить»), хранится 7 дней
+ALERT_TTL = timedelta(days=7)
+MAX_ALERT_TEXT = 3500                     # лимит Telegram 4096 символов на всё сообщение
 SETTINGS_COLLECTION = "message_tracker"
 SETTINGS_ID = "settings"
 
@@ -133,19 +139,43 @@ class TrackerStore:
         res = await asyncio.to_thread(lambda: _db()[TARGETS_COLLECTION].delete_one({"_id": key}))
         return res.deleted_count > 0
 
+    async def save_alert(self, alert_id: str, doc: dict):
+        await asyncio.to_thread(lambda: _db()[ALERTS_COLLECTION].replace_one({"_id": alert_id}, doc, upsert=True))
+
+    async def get_alert(self, alert_id: str) -> Optional[dict]:
+        return await asyncio.to_thread(lambda: _db()[ALERTS_COLLECTION].find_one({"_id": alert_id}))
+
+    async def find_alert_by_message(self, chat_id: str, message_id: int) -> Optional[dict]:
+        return await asyncio.to_thread(lambda: _db()[ALERTS_COLLECTION].find_one({f"bot_messages.{chat_id}": message_id}))
+
+    async def cleanup_alerts(self, older_than: datetime):
+        await asyncio.to_thread(lambda: _db()[ALERTS_COLLECTION].delete_many({"created_at": {"$lt": older_than}}))
+
 
 # ---------------------------------------------------------------- алерты
 
 def build_alert(account_name: str, label: str, sender_username: Optional[str], text: str) -> str:
-    return (f"🔔 *Telegram Alert*\n\n"
-            f"📥 *Куда пришло:* {account_name}\n"
-            f"👤 *Отправитель:* {label}" + (f" (@{sender_username})" if sender_username else "") + "\n"
-            f"💬 *Сообщение:*\n{text}")
+    """HTML: ники с подчёркиваниями и любой текст показываются как есть (раньше Markdown их съедал или ронял алерт)."""
+    if len(text) > MAX_ALERT_TEXT:
+        text = text[:MAX_ALERT_TEXT] + "… (обрезано)"
+    return (f"🔔 <b>Telegram Alert</b>\n\n"
+            f"📥 <b>Куда пришло:</b> {html.escape(account_name)}\n"
+            f"👤 <b>Отправитель:</b> {html.escape(label)}" + (f" (@{html.escape(sender_username)})" if sender_username else "") + "\n"
+            f"💬 <b>Сообщение:</b>\n{html.escape(text)}")
 
 
-async def send_alert(text: str):
-    await TelegramManager.send_message(token=BOT_TOKEN, chat_ids=[str(c) for c in ADMIN_CHAT_IDS],
-                                       message=text, use_markdown=True, parse_mode="Markdown")
+async def bot_send(chat_id: str, text: str, markup: Optional[dict] = None) -> Optional[int]:
+    """Отправка сообщения ботом трекера (HTML, с кнопками). message_id или None."""
+    from utils.tg_bot import BotApi
+    params = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+    if markup:
+        params["reply_markup"] = markup
+    api = BotApi(BOT_TOKEN, "Tracker alert")
+    try:
+        return (await api.call("sendMessage", **params))["message_id"]
+    except Exception as e:
+        logger.error(f"Failed to send alert: {api.clean(e)}")
+        return None
 
 
 async def send_notice(text: str):
@@ -228,6 +258,10 @@ class AccountRunner:
             if poll:
                 poll.cancel()
 
+    def _meta(self, peer_id, peer_username, label) -> dict:
+        return {"account_id": self.id, "account_name": self.name, "peer_id": peer_id,
+                "peer_username": peer_username, "label": label}
+
     # --- совпадение с целью
     def match_target(self, sender_id, sender_username) -> Optional[dict]:
         for target in self.tracker.targets:
@@ -256,7 +290,8 @@ class AccountRunner:
             self.last_msg_ids[chat_key] = event.message.id
             label = target.get("name_label") or (f"@{sender_username}" if sender_username else f"User {sender_id}")
             logger.info(f"MATCHED: message on '{self.name}' from '{label}'")
-            await self.tracker.alert(build_alert(self.name, label, sender_username, event.text or "[Media/No text]"))
+            await self.tracker.send_alert(build_alert(self.name, label, sender_username, event.text or "[Media/No text]"),
+                                          self._meta(sender_id, sender_username, label))
         except Exception as e:
             logger.error(f"Error handling new message on '{self.name}': {e}", exc_info=True)
 
@@ -318,7 +353,8 @@ class AccountRunner:
                         continue
                     label = target.get("name_label") or (f"@{sender_username}" if sender_username else f"User {msg.sender_id}")
                     logger.info(f"Fallback poll: new message from '{label}' (ID {msg.id}) on '{self.name}'")
-                    await self.tracker.alert(build_alert(self.name, label, sender_username, msg.text or "[Media/No text]"))
+                    await self.tracker.send_alert(build_alert(self.name, label, sender_username, msg.text or "[Media/No text]"),
+                                                  self._meta(msg.sender_id, sender_username, label))
                     self.last_msg_ids[chat_key] = msg.id
             except Exception as e:
                 st = dead_status(e)
@@ -336,10 +372,12 @@ def default_client_factory(session: str, api_id, api_hash):
 
 
 class Tracker:
-    def __init__(self, store, alert: Callable = send_alert, notify: Callable = send_notice,
-                 client_factory: Callable = default_client_factory):
+    def __init__(self, store, bot_send: Callable = bot_send, notify: Callable = send_notice,
+                 client_factory: Callable = default_client_factory, admin_chats: Optional[List] = None):
         self.store = store
-        self.alert = alert
+        self.bot_send = bot_send
+        self.admin_chats = [str(c) for c in (admin_chats if admin_chats is not None else ADMIN_CHAT_IDS)]
+        self._last_cleanup = None
         self.notify = notify
         self.client_factory = client_factory
         self.runners: Dict[int, AccountRunner] = {}
@@ -425,6 +463,77 @@ class Tracker:
                               f"Сообщения на этот аккаунт не отслеживаются.\n"
                               f"Перелогиньте: /accounts → {html.escape(runner.name)} → 🔄 Перелогинить")
 
+    async def send_alert(self, text: str, meta: dict):
+        """Алерт во все чаты владельца с кнопкой «↩️ Ответить»; связку алерт → аккаунт/отправитель — в базу."""
+        alert_id = secrets.token_hex(5)
+        markup = {"inline_keyboard": [[{"text": "↩️ Ответить", "callback_data": f"rp|{alert_id}"}]]}
+        sent = {}
+        for chat in self.admin_chats:
+            mid = await self.bot_send(chat, text, markup)
+            if mid:
+                sent[chat] = mid
+        if sent:
+            try:
+                await self.store.save_alert(alert_id, {**meta, "bot_messages": sent, "created_at": now_utc()})
+            except Exception as e:
+                logger.error(f"Failed to save alert link: {e}")
+
+    def _peer_candidates(self, alert: dict):
+        yield alert.get("peer_id")
+        if alert.get("peer_username"):
+            yield alert["peer_username"]
+
+    async def send_reply(self, alert: dict, text: Optional[str] = None, file: Optional[bytes] = None,
+                         file_name: Optional[str] = None, as_document: bool = False):
+        """Ответ с аккаунта, куда пришло сообщение, его отправителю. (id сообщения, None) или (None, причина)."""
+        runner = self.runners.get(alert.get("account_id"))
+        if not runner or not runner.ready:
+            return None, "аккаунт сейчас не подключён"
+        last_error = None
+        for peer in self._peer_candidates(alert):
+            if not peer:
+                continue
+            try:
+                if file is not None:
+                    buf = io.BytesIO(file)
+                    buf.name = file_name or ("photo.jpg" if not as_document else "file")
+                    msg = await runner.client.send_file(peer, buf, caption=text or None, force_document=as_document)
+                else:
+                    msg = await runner.client.send_message(peer, text)
+                return msg.id, None
+            except ValueError as e:          # собеседник не найден в кэше сессии — пробуем по @нику
+                last_error = e
+                continue
+            except Exception as e:
+                logger.error(f"Reply failed on '{runner.name}': {type(e).__name__}: {e}")
+                return None, f"Telegram отклонил отправку: {type(e).__name__}"
+        return None, f"не удалось найти собеседника ({type(last_error).__name__ if last_error else 'нет ID'})"
+
+    async def delete_reply(self, alert: dict, message_id: int):
+        runner = self.runners.get(alert.get("account_id"))
+        if not runner or not runner.ready:
+            return "аккаунт сейчас не подключён"
+        for peer in self._peer_candidates(alert):
+            if not peer:
+                continue
+            try:
+                await runner.client.delete_messages(peer, [message_id], revoke=True)
+                return None
+            except ValueError:
+                continue
+            except Exception as e:
+                return f"Telegram отклонил удаление: {type(e).__name__}"
+        return "не удалось найти собеседника"
+
+    async def cleanup_alerts(self):
+        if self._last_cleanup and now_utc() - self._last_cleanup < timedelta(hours=1):
+            return
+        self._last_cleanup = now_utc()
+        try:
+            await self.store.cleanup_alerts(now_utc() - ALERT_TTL)
+        except Exception as e:
+            logger.error(f"Failed to clean old alerts: {e}")
+
     def running_count(self) -> int:
         return sum(1 for r in self.runners.values() if r.ready)
 
@@ -436,6 +545,7 @@ async def tracker_loop(tracker: Tracker):
         try:
             await tracker.reload_targets()
             await tracker.sync()
+            await tracker.cleanup_alerts()
         except asyncio.CancelledError:
             raise
         except Exception as e:
