@@ -42,6 +42,7 @@ DB_NAME = "support_bot"
 LOOP_SEC = 20
 ERROR_ALERT_STREAK = 3          # подряд неудачных проверок — тихое «источник не отвечает»
 SEEN_LIMIT = 500
+DAY_MS = 86_400_000
 KYIV = ZoneInfo("Europe/Kyiv")
 HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                               "(KHTML, like Gecko) Chrome/124 Safari/537.36"}
@@ -84,14 +85,14 @@ def first_ts(*values) -> int:
     return 0
 
 
-def date_lines(start: int, end: int, result: int, result_label: str) -> List[str]:
+def date_lines(start: int, end: int, result: int, result_label: str, result_date_only: bool = False) -> List[str]:
     lines = []
     if start:
         lines.append(f"🟢 Старт: {fmt_dt(start)} (Киев)")
     if end:
         lines.append(f"🏁 Финиш: {fmt_dt(end)}")
     if result:
-        lines.append(f"🏆 {result_label}: {fmt_dt(result)}")
+        lines.append(f"🏆 {result_label}: {fmt_d(result) if result_date_only else fmt_dt(result)}")
     return lines
 
 
@@ -286,13 +287,15 @@ class OkxFlashEarn(Watcher):
 
     @staticmethod
     def _dates(a: dict):
+        """(старт, финиш, результаты): результаты, как и на Bybit, — на следующий день после финиша (точного
+        времени OKX не даёт, поэтому показываем только дату; payoutDeadline в API — крайний срок, а не день выплаты)."""
         d = a.get("_detail") or {}
-        return (first_ts(a.get("startTime"), d.get("startTime")), first_ts(a.get("endTime"), d.get("endTime")),
-                first_ts(d.get("payoutDeadline")) if a["_kind"] == "trade" else 0)
+        end = first_ts(a.get("endTime"), d.get("endTime"))
+        return first_ts(a.get("startTime"), d.get("startTime")), end, end + DAY_MS if end else 0
 
     async def render_new(self, item: Item) -> str:
         a = item.data
-        dates = date_lines(*self._dates(a), "Выплата наград до")
+        dates = date_lines(*self._dates(a), "Результаты", result_date_only=True)
         if a["_kind"] == "trade":
             link = (a.get("_detail") or {}).get("shortLink") or self.PAGE
             section = self.SECTION.get(a.get("tradexSection"), a.get("tradexSection") or "")
@@ -309,7 +312,7 @@ class OkxFlashEarn(Watcher):
 
     def render_short(self, item: Item) -> str:
         a = item.data
-        dates = date_short(*self._dates(a), "выплата до")
+        dates = date_short(*self._dates(a), "итоги")
         tail = f" · {dates}" if dates else ""
         if a["_kind"] == "trade":
             section = self.SECTION.get(a.get("tradexSection"), "")

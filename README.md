@@ -260,7 +260,8 @@ USDC-перпы Bybit/Bitget — `BTCPERP`, остальные — `BTCUSDT`. О
   стейкинг-проекты (`stake-earn/projects`, ongoing/upcoming).
 
 В сообщениях — даты по Киеву: старт, финиш и результаты (Bybit — `project/detail?projectCode=`: `trade*` или
-`deposit*` + `publishTime`; OKX — `flash-earn-trade/public/detail/{id}`: `payoutDeadline` = выплата наград до).
+`deposit*` + `publishTime`; OKX — старт/финиш из списка, результаты = следующий день после финиша, только дата;
+`payoutDeadline` в API — крайний срок, а не день выплаты).
 Детальные карточки кэшируются на час; если карточка недоступна — даты из общего списка (без старта у Bybit).
 
 Проверка раз в 5 минут. Первый проход — тихое «Слежу, сейчас активно: …», дальше уведомление со звуком только о новых
