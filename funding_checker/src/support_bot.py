@@ -69,6 +69,42 @@ def fmt_dt(ms) -> str:
     return datetime.fromtimestamp(ms / 1000, KYIV).strftime("%d.%m %H:%M")
 
 
+def fmt_d(ms) -> str:
+    return fmt_dt(ms).split(" ")[0]
+
+
+def first_ts(*values) -> int:
+    """Первая ненулевая метка времени (мс) из перечисленных; 0 — если нет ни одной."""
+    for v in values:
+        try:
+            if int(v) > 0:
+                return int(v)
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
+def date_lines(start: int, end: int, result: int, result_label: str) -> List[str]:
+    lines = []
+    if start:
+        lines.append(f"🟢 Старт: {fmt_dt(start)} (Киев)")
+    if end:
+        lines.append(f"🏁 Финиш: {fmt_dt(end)}")
+    if result:
+        lines.append(f"🏆 {result_label}: {fmt_dt(result)}")
+    return lines
+
+
+def date_short(start: int, end: int, result: int, result_label: str) -> str:
+    if start and end:
+        out = f"{fmt_d(start)} → {fmt_d(end)}"
+    elif end:
+        out = f"до {fmt_d(end)}"
+    else:
+        return ""
+    return out + (f", {result_label} {fmt_d(result)}" if result else "")
+
+
 async def get_json(url: str, params: Optional[dict] = None):
     session = await SessionManager.get_session()
     async with session.get(url, params=params, headers=HTTP_HEADERS) as resp:
@@ -80,6 +116,31 @@ async def get_json(url: str, params: Optional[dict] = None):
 
 
 # ---------------------------------------------------------------- библиотека наблюдений
+
+class DetailCache:
+    """Детальные карточки кампаний: тянем один раз и держим ttl, чтобы не дёргать биржу каждую проверку."""
+
+    def __init__(self, loader: Callable[[str], Awaitable[dict]], ttl: float = 3600, clock=now_ts):
+        self.loader, self.ttl, self.clock = loader, ttl, clock
+        self.data: Dict[str, tuple] = {}
+
+    async def get(self, key: str, label: str) -> dict:
+        hit = self.data.get(key)
+        if hit and self.clock() - hit[0] < self.ttl:
+            return hit[1]
+        try:
+            detail = await self.loader(key) or {}
+        except Exception as e:
+            logger.warning(f"{label}: детали {key} не получены: {e}")
+            return hit[1] if hit else {}
+        self.data[key] = (self.clock(), detail)
+        return detail
+
+    def keep(self, keys: Set[str]):
+        for k in list(self.data):
+            if k not in keys:
+                del self.data[k]
+
 
 @dataclass
 class Item:
@@ -108,12 +169,36 @@ class BybitTokenSplash(Watcher):
     title = "Bybit · новые Token Splash"
     about = "новые кампании Token Splash на Bybit"
     URL = "https://api2.bybit.com/spot/api/deposit-activity/v2/project/ongoing/projectList"
+    DETAIL_URL = "https://api2.bybit.com/spot/api/deposit-activity/v2/project/detail"
+
+    def __init__(self):
+        self.details = DetailCache(self._load_detail)
+
+    async def _load_detail(self, code: str) -> dict:
+        data = await get_json(self.DETAIL_URL, {"projectCode": code})
+        if not isinstance(data, dict) or data.get("ret_code") != 0:
+            raise RuntimeError(f"ret_code={data.get('ret_code') if isinstance(data, dict) else '?'}")
+        return data.get("result") or {}
 
     async def fetch(self, params: dict) -> List[Item]:
         data = await get_json(self.URL)
         if not isinstance(data, dict) or data.get("ret_code") != 0:
             raise RuntimeError(f"ответ Bybit: ret_code={data.get('ret_code') if isinstance(data, dict) else '?'}")
-        return [Item(str(p["code"]), p) for p in (data.get("result") or []) if isinstance(p, dict) and p.get("code")]
+        items = [Item(str(p["code"]), dict(p)) for p in (data.get("result") or []) if isinstance(p, dict) and p.get("code")]
+        self.details.keep({i.key for i in items})
+        for i in items:       # даты старта/итогов есть только в детальной карточке
+            i.data["_detail"] = await self.details.get(i.key, "Bybit Token Splash")
+        return items
+
+    @staticmethod
+    def _dates(p: dict):
+        """(старт, финиш, результаты) в мс: торговые задачи — trade*, депозитные — deposit*; 0 — нет данных."""
+        d = p.get("_detail") or {}
+        start = first_ts(d.get("tradeStart"), d.get("depositStart"), d.get("applyStart"),
+                         p.get("depositStart"), p.get("applyStart"))
+        end = first_ts(d.get("tradeEnd"), d.get("depositEnd"), p.get("depositEnd"), p.get("applyEnd"))
+        result = first_ts(d.get("tradePublishTime"), d.get("publishTime"), p.get("publishTime"))
+        return start, end, result
 
     @staticmethod
     def _pool(p: dict) -> str:
@@ -133,8 +218,11 @@ class BybitTokenSplash(Watcher):
         lines.append(f"💰 Пул: {html.escape(self._pool(p))}")
         if p.get("tokenList"):
             lines.append(f"🪙 Активы: {html.escape(', '.join(map(str, p['tokenList'])))}")
-        if p.get("applyEnd"):
-            lines.append(f"⏳ Регистрация до {fmt_dt(p['applyEnd'])} (Киев)")
+        start, end, result = self._dates(p)
+        lines += date_lines(start, end, result, "Результаты")
+        apply_end = first_ts(p.get("applyEnd"))
+        if apply_end and apply_end != end:
+            lines.append(f"⏳ Регистрация до {fmt_dt(apply_end)}")
         if p.get("participants") is not None:
             lines.append(f"👥 Участников: {fmt_num(p['participants'])}")
         lines.append(f"🔗 https://www.bybit.com/en/trade/spot/token-splash/detail?code={html.escape(item.key)}")
@@ -142,8 +230,9 @@ class BybitTokenSplash(Watcher):
 
     def render_short(self, item: Item) -> str:
         p = item.data
-        end = f", регистрация до {fmt_dt(p['applyEnd'])}" if p.get("applyEnd") else ""
-        return f"• <b>{html.escape(str(p.get('token') or '?'))}</b> — пул {html.escape(self._pool(p))}{end}"
+        dates = date_short(*self._dates(p), "итоги")
+        return (f"• <b>{html.escape(str(p.get('token') or '?'))}</b> — пул {html.escape(self._pool(p))}"
+                + (f" · {dates}" if dates else ""))
 
 
 class OkxFlashEarn(Watcher):
@@ -156,6 +245,15 @@ class OkxFlashEarn(Watcher):
     PAGE = "https://www.okx.com/ru/flash-earn"
     SECTION = {"PERP": "фьючерсы", "SPOT": "спот"}
 
+    def __init__(self):
+        self.details = DetailCache(self._load_detail)
+
+    async def _load_detail(self, activity_id: str) -> dict:
+        data = await get_json(self.TRADE_DETAIL_URL.format(activity_id))
+        if not isinstance(data, dict) or str(data.get("code")) != "0":
+            raise RuntimeError(f"code={data.get('code') if isinstance(data, dict) else '?'}")
+        return data.get("data") or {}
+
     async def fetch(self, params: dict) -> List[Item]:
         items: List[Item] = []
         trade = await get_json(self.TRADE_URL, {"status": "ALL", "page": 1, "pageSize": 50})
@@ -164,6 +262,10 @@ class OkxFlashEarn(Watcher):
         for a in (trade.get("data") or {}).get("items") or []:
             if a.get("status") in ("LIVE", "UPCOMING") and a.get("activityId"):
                 items.append(Item(f"trade:{a['activityId']}", {**a, "_kind": "trade"}))
+        trade_ids = {str(i.data["activityId"]) for i in items}
+        self.details.keep(trade_ids)
+        for i in items:       # короткая ссылка и срок выплаты есть только в детальной карточке
+            i.data["_detail"] = await self.details.get(str(i.data["activityId"]), "OKX Flash Earn")
         stake = await get_json(self.STAKE_URL)
         if not isinstance(stake, dict) or stake.get("code") not in (0, "0"):
             raise RuntimeError(f"ответ OKX (stake): code={stake.get('code') if isinstance(stake, dict) else '?'}")
@@ -182,40 +284,39 @@ class OkxFlashEarn(Watcher):
         return " + ".join(f"{fmt_num(r.get('totalRewardAmount'))} {r.get('currencyName', '')}".strip()
                           for r in p.get("rewardDetails") or []) or "—"
 
+    @staticmethod
+    def _dates(a: dict):
+        d = a.get("_detail") or {}
+        return (first_ts(a.get("startTime"), d.get("startTime")), first_ts(a.get("endTime"), d.get("endTime")),
+                first_ts(d.get("payoutDeadline")) if a["_kind"] == "trade" else 0)
+
     async def render_new(self, item: Item) -> str:
         a = item.data
+        dates = date_lines(*self._dates(a), "Выплата наград до")
         if a["_kind"] == "trade":
-            link = self.PAGE
-            try:       # короткая ссылка на кампанию есть только в детальной карточке
-                detail = await get_json(self.TRADE_DETAIL_URL.format(a["activityId"]))
-                link = ((detail or {}).get("data") or {}).get("shortLink") or link
-            except Exception as e:
-                logger.warning(f"OKX Flash Earn: детали {a['activityId']} не получены: {e}")
+            link = (a.get("_detail") or {}).get("shortLink") or self.PAGE
             section = self.SECTION.get(a.get("tradexSection"), a.get("tradexSection") or "")
             soon = " · ⏳ скоро старт" if a.get("status") == "UPCOMING" else ""
             return "\n".join([
                 f"🆕 <b>OKX Flash Earn: {html.escape(self._pairs(a))}</b>" + (f" ({section})" if section else "") + soon,
                 f"💰 Пул: {fmt_num(a.get('prizePoolTotal'))} {html.escape(str(a.get('prizePoolCurrency') or ''))}",
-                f"📅 {fmt_dt(a.get('startTime'))} → {fmt_dt(a.get('endTime'))} (Киев)",
+                *dates,
                 f"👥 Участников: {fmt_num(a.get('enrolledCount'))}",
                 f"🔗 {html.escape(link)}"])
         soon = " · ⏳ скоро старт" if a.get("_bucket") == "upcomingProjects" else ""
-        lines = [f"🆕 <b>OKX Flash Earn (стейкинг): {html.escape(self._rewards(a))}</b>{soon}"]
-        if a.get("startTime"):
-            lines.append(f"📅 {fmt_dt(a.get('startTime'))} → {fmt_dt(a.get('endTime'))} (Киев)")
-        elif a.get("endTime"):
-            lines.append(f"📅 до {fmt_dt(a.get('endTime'))} (Киев)")
-        lines.append(f"🔗 {self.PAGE}")
-        return "\n".join(lines)
+        return "\n".join([f"🆕 <b>OKX Flash Earn (стейкинг): {html.escape(self._rewards(a))}</b>{soon}",
+                          *dates, f"🔗 {self.PAGE}"])
 
     def render_short(self, item: Item) -> str:
         a = item.data
+        dates = date_short(*self._dates(a), "выплата до")
+        tail = f" · {dates}" if dates else ""
         if a["_kind"] == "trade":
             section = self.SECTION.get(a.get("tradexSection"), "")
             return (f"• <b>{html.escape(self._pairs(a))}</b>" + (f" ({section})" if section else "")
                     + f" — пул {fmt_num(a.get('prizePoolTotal'))} {html.escape(str(a.get('prizePoolCurrency') or ''))}"
-                    + f", до {fmt_dt(a.get('endTime'))}")
-        return f"• стейкинг: <b>{html.escape(self._rewards(a))}</b>, до {fmt_dt(a.get('endTime'))}"
+                    + tail)
+        return f"• стейкинг: <b>{html.escape(self._rewards(a))}</b>{tail}"
 
 
 WATCHERS: Dict[str, Watcher] = {w.type: w for w in (BybitTokenSplash(), OkxFlashEarn())}
