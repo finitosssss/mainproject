@@ -15,6 +15,8 @@
 MongoDB: база support_bot — tasks (задачи), requests (запросы свободным текстом), settings.
 """
 import os
+import re
+import json
 import html
 import time
 import asyncio
@@ -104,6 +106,16 @@ def date_short(start: int, end: int, result: int, result_label: str) -> str:
     else:
         return ""
     return out + (f", {result_label} {fmt_d(result)}" if result else "")
+
+
+async def get_text(url: str) -> str:
+    session = await SessionManager.get_session()
+    async with session.get(url, headers=HTTP_HEADERS) as resp:
+        if resp.status in (403, 418, 429):
+            raise RuntimeError(f"доступ ограничен (HTTP {resp.status})")
+        if resp.status != 200:
+            raise RuntimeError(f"HTTP {resp.status}")
+        return await resp.text()
 
 
 async def get_json(url: str, params: Optional[dict] = None):
@@ -322,8 +334,84 @@ class OkxFlashEarn(Watcher):
         return f"• стейкинг: <b>{html.escape(self._rewards(a))}</b>{tail}"
 
 
-WATCHERS: Dict[str, Watcher] = {w.type: w for w in (BybitTokenSplash(), OkxFlashEarn())}
-DEFAULT_TASKS = ["bybit_token_splash", "okx_flash_earn"]      # создаются один раз при первом запуске
+class OkxXLaunch(Watcher):
+    """OKX Boost · X Launch. Публичный API (priapi/v1/dapp/boost/launchpool/list) без браузерных cookies отдаёт
+    устаревший архив, поэтому список берём так же, как сайт: из данных страницы (window.__INIT_STATE__ →
+    BoostLaunchpool.launchpool.pools) — там только текущие и предстоящие кампании."""
+    type = "okx_x_launch"
+    title = "OKX · новые X Launch"
+    about = "новые кампании OKX Boost X Launch (торговые кампании за объём в OKX Wallet)"
+    PAGE = "https://web3.okx.com/boost/x-launch"
+    STATE_RE = re.compile(r'window\.__INIT_STATE__\.appContext = parseData\(("(?:[^"\\]|\\.)*")')
+    CHAINS = {"1": "Ethereum", "56": "BNB Chain", "196": "X Layer", "501": "Solana", "784": "Sui",
+              "8453": "Base", "42161": "Arbitrum", "59144": "Linea", "9745": "Plasma", "1672": "Pharos"}
+    ENDED = 5
+
+    @classmethod
+    def parse(cls, page: str) -> List[dict]:
+        m = cls.STATE_RE.search(page)
+        if not m:
+            raise RuntimeError("на странице X Launch не найдены данные (__INIT_STATE__)")
+        state = json.loads(json.loads(m.group(1)))
+        try:
+            return state["appContext"]["initialProps"]["BoostLaunchpool"]["launchpool"]["pools"] or []
+        except (KeyError, TypeError):
+            raise RuntimeError("X Launch: изменилась структура данных страницы") from None
+
+    async def fetch(self, params: dict) -> List[Item]:
+        pools = self.parse(await get_text(self.PAGE))
+        now_ms = now_ts() * 1000
+        items = []
+        for p in pools:
+            claim_end = int((p.get("times") or {}).get("claimEndTime") or 0)
+            if p.get("id") is None or p.get("status") == self.ENDED or (claim_end and claim_end < now_ms):
+                continue
+            items.append(Item(str(p["id"]), p))
+        return items
+
+    @staticmethod
+    def phase(p: dict, now_ms: Optional[float] = None) -> str:
+        t = p.get("times") or {}
+        now_ms = now_ms if now_ms is not None else now_ts() * 1000
+        js, je, cs = (int(t.get(k) or 0) for k in ("joinStartTime", "joinEndTime", "claimStartTime"))
+        if js and now_ms < js:
+            return "⏳ скоро старт"
+        if je and now_ms < je:
+            return "🟢 идёт торговля"
+        if cs and now_ms < cs:
+            return "🧮 подсчёт итогов"
+        return "🎁 идёт клейм"
+
+    def _reward(self, p: dict) -> str:
+        r = p.get("reward") or {}
+        chain = self.CHAINS.get(str(r.get("chainId")), f"сеть {r.get('chainId')}")
+        return f"{fmt_num(r.get('amount'))} {r.get('token') or ''}".strip() + f" · {chain}"
+
+    async def render_new(self, item: Item) -> str:
+        p, t = item.data, item.data.get("times") or {}
+        name = html.escape(str(p.get("name") or p.get("homeName") or "?").strip())
+        kind = " (акции/RWA)" if p.get("activitySubType") == "rwa" else ""
+        lines = [f"🆕 <b>OKX X Launch: {name}</b>{kind} · {self.phase(p)}",
+                 f"💰 Награды: {html.escape(self._reward(p))}",
+                 f"🟢 Старт: {fmt_dt(t.get('joinStartTime'))} (Киев)",
+                 f"🏁 Финиш: {fmt_dt(t.get('joinEndTime'))}",
+                 f"🏆 Клейм наград: {fmt_dt(t.get('claimStartTime'))} → {fmt_dt(t.get('claimEndTime'))}",
+                 f"👥 Участников: {fmt_num(p.get('participants'))}"]
+        if p.get("tokenDesc"):
+            lines.append(f"📝 {html.escape(str(p['tokenDesc'])[:200])}")
+        lines.append(f"🔗 {self.PAGE}/{html.escape(str(p.get('navName') or ''))}")
+        return "\n".join(lines)
+
+    def render_short(self, item: Item) -> str:
+        p, t = item.data, item.data.get("times") or {}
+        name = html.escape(str(p.get("homeName") or p.get("name") or "?").strip())
+        return (f"• <b>{name}</b> — {html.escape(self._reward(p))} · {fmt_d(t.get('joinStartTime'))} → "
+                f"{fmt_d(t.get('joinEndTime'))}, клейм {fmt_d(t.get('claimStartTime'))} · {self.phase(p)}")
+
+
+WATCHERS: Dict[str, Watcher] = {w.type: w for w in (BybitTokenSplash(), OkxFlashEarn(), OkxXLaunch())}
+DEFAULT_TASKS = ["bybit_token_splash", "okx_flash_earn", "okx_x_launch"]   # каждая создаётся один раз
+LEGACY_DEFAULTS = {"bybit_token_splash", "okx_flash_earn"}                  # были до флагов seeded_<тип>
 
 
 # ---------------------------------------------------------------- MongoDB
@@ -387,12 +475,15 @@ class SupportEngine:
 
     async def seed_defaults(self):
         """Наблюдения по умолчанию создаются один раз — если владелец их удалит, после рестарта не вернутся."""
-        if await self.store.get_flag("defaults_seeded"):
-            return
+        legacy = await self.store.get_flag("defaults_seeded")      # старый общий флаг — первые два типа
         existing = {t["_id"] for t in await self.store.load_tasks()}
         for wtype in DEFAULT_TASKS:
-            if wtype not in existing:
+            flag = f"seeded_{wtype}"
+            if await self.store.get_flag(flag):
+                continue
+            if not (legacy and wtype in LEGACY_DEFAULTS) and wtype not in existing and wtype in self.watchers:
                 await self.store.save_task(new_task(self.watchers[wtype]))
+            await self.store.set_flag(flag)
         await self.store.set_flag("defaults_seeded")
 
     async def tick(self):

@@ -30,7 +30,7 @@
 | `volume_tracker.py` + `volume_bot.py` | Аномальные минутные объёмы; по выбору для каждой пары — серии зелёных свечей и затишье. Пары и проверки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
 | `telegram_tracker.py` + `tracker_bot.py` | User-аккаунты Telegram (Telethon) слушают сообщения от заданных отправителей и пересылают алерт ботом. Аккаунты и отправители — командами бота | ✅ работает |
 | `earn_tracker.py` | Сводки утром и вечером: топ разниц ставок Simple Earn между Binance, Bybit и OKX. Позиции Earn + шорт-хедж (`/add`, биржи кнопками): алерты по чистой доходности и фандингу | ✅ работает |
-| `support_bot.py` | Бот-помощник: наблюдения по запросу (новые Bybit Token Splash, новые OKX Flash Earn), постоянные и «до даты», список задач `/tasks` | ✅ работает |
+| `support_bot.py` | Бот-помощник: наблюдения по запросу (новые Bybit Token Splash, новые OKX Flash Earn, новые OKX X Launch), постоянные и «до даты», список задач `/tasks` | ✅ работает |
 | `launchx_okx_trader.py` + `launchx_okx_bot.py` | Набор объёма в кампаниях OKX Boost · X Launch (X Layer): круги «купить → продать» через OKX DEX до цели, со стопами по потерям и времени. Кампании и параметры — кнопками в боте, реальные обмены только с подтверждением | ✅ готов, ждёт ключей |
 | `funding_monitor.py` | Фандинг пробил порог (ниже минусового или выше плюсового) перед расчётом. Токены и настройки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
 
@@ -262,6 +262,10 @@ USDC-перпы Bybit/Bitget — `BTCPERP`, остальные — `BTCUSDT`. О
 - **Bybit · новые Token Splash** — `api2.bybit.com/.../deposit-activity/v2/project/ongoing/projectList`, новая кампания = новый `code`;
 - **OKX · новые Flash Earn** — торговые кампании (в т.ч. фьючерсные: `flash-earn-trade/public/list?status=ALL`, LIVE/UPCOMING) и
   стейкинг-проекты (`stake-earn/projects`, ongoing/upcoming).
+- **OKX · новые X Launch** — страница `web3.okx.com/boost/x-launch`, данные из `window.__INIT_STATE__` →
+  `BoostLaunchpool.launchpool.pools` (там только текущие и предстоящие; публичный `priapi/v1/dapp/boost/launchpool/list`
+  без браузерных cookies отдаёт устаревший архив). Новая кампания = новый `id`; фаза — по времени
+  (скоро старт / торговля / подсчёт / клейм), в сообщении — старт, финиш, клейм, награды и сеть.
 
 В сообщениях — даты по Киеву: старт, финиш и результаты (Bybit — `project/detail?projectCode=`: `trade*` или
 `deposit*` + `publishTime`; OKX — старт/финиш из списка, результаты = следующий день после финиша, только дата;
@@ -276,6 +280,7 @@ USDC-перпы Bybit/Bitget — `BTCPERP`, остальные — `BTCUSDT`. О
 `ANTHROPIC_API_KEY` (оплата — баланс API на console.anthropic.com, отдельно от подписки Claude).
 
 **MongoDB** (база `support_bot`): `tasks` (задачи и что уже видели), `requests`, `settings`.
+Стандартные наблюдения создаются по одному разу (флаги `seeded_<тип>` в `settings.flags`): удалённое владельцем не возвращается, новый тип появляется сам.
 
 ### 🚀 LaunchX OKX (кампании OKX Boost · X Launch)
 
