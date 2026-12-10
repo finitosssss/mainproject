@@ -22,7 +22,7 @@ import time
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Awaitable, Callable, Dict, List, Optional, Set
+from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
@@ -108,14 +108,15 @@ def date_short(start: int, end: int, result: int, result_label: str) -> str:
     return out + (f", {result_label} {fmt_d(result)}" if result else "")
 
 
-async def get_text(url: str) -> str:
+async def get_text(url: str) -> Tuple[str, str]:
+    """(текст, конечный URL после редиректов)."""
     session = await SessionManager.get_session()
     async with session.get(url, headers=HTTP_HEADERS) as resp:
         if resp.status in (403, 418, 429):
             raise RuntimeError(f"доступ ограничен (HTTP {resp.status})")
         if resp.status != 200:
             raise RuntimeError(f"HTTP {resp.status}")
-        return await resp.text()
+        return await resp.text(), str(resp.url)
 
 
 async def get_json(url: str, params: Optional[dict] = None):
@@ -342,6 +343,7 @@ class OkxXLaunch(Watcher):
     title = "OKX · новые X Launch"
     about = "новые кампании OKX Boost X Launch (торговые кампании за объём в OKX Wallet)"
     PAGE = "https://web3.okx.com/boost/x-launch"
+    API = "https://web3.okx.com/priapi/v1/dapp/boost/launchpool/list"    # type=1 — текущие (может быть пусто)
     STATE_RE = re.compile(r'window\.__INIT_STATE__\.appContext = parseData\(("(?:[^"\\]|\\.)*")')
     CHAINS = {"1": "Ethereum", "56": "BNB Chain", "196": "X Layer", "501": "Solana", "784": "Sui",
               "8453": "Base", "42161": "Arbitrum", "59144": "Linea", "9745": "Plasma", "1672": "Pharos"}
@@ -358,8 +360,25 @@ class OkxXLaunch(Watcher):
         except (KeyError, TypeError):
             raise RuntimeError("X Launch: изменилась структура данных страницы") from None
 
+    async def _pools(self) -> List[dict]:
+        """Сначала страница, если в ней нет данных — запасной API. Оба пусто — ошибка с тем, что ответил сервер."""
+        page, final_url = await get_text(self.PAGE)
+        try:
+            return self.parse(page)
+        except RuntimeError as page_error:
+            title = re.search(r"<title[^>]*>(.*?)</title>", page, re.S)
+            diag = (f"{page_error}; страница: {final_url}, {len(page)} симв., "
+                    f"title «{(title.group(1).strip()[:80] if title else '—')}»")
+        api = await get_json(self.API, {"type": 1})
+        pools = ((api or {}).get("data") or {}).get("pools") if isinstance(api, dict) else None
+        if pools:
+            return pools
+        total = ((api or {}).get("data") or {}).get("total") if isinstance(api, dict) else "?"
+        raise RuntimeError(f"{diag}; запасной API: code={(api or {}).get('code') if isinstance(api, dict) else '?'}, "
+                           f"total={total}")
+
     async def fetch(self, params: dict) -> List[Item]:
-        pools = self.parse(await get_text(self.PAGE))
+        pools = await self._pools()
         now_ms = now_ts() * 1000
         items = []
         for p in pools:
