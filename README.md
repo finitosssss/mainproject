@@ -31,6 +31,7 @@
 | `telegram_tracker.py` + `tracker_bot.py` | User-аккаунты Telegram (Telethon) слушают сообщения от заданных отправителей и пересылают алерт ботом. Аккаунты и отправители — командами бота | ✅ работает |
 | `earn_tracker.py` | Сводки утром и вечером: топ разниц ставок Simple Earn между Binance, Bybit и OKX. Позиции Earn + шорт-хедж (`/add`, биржи кнопками): алерты по чистой доходности и фандингу | ✅ работает |
 | `support_bot.py` | Бот-помощник: наблюдения по запросу (новые Bybit Token Splash, новые OKX Flash Earn), постоянные и «до даты», список задач `/tasks` | ✅ работает |
+| `launchx_okx_trader.py` + `launchx_okx_bot.py` | Набор объёма в кампаниях OKX Boost · X Launch (X Layer): круги «купить → продать» через OKX DEX до цели, со стопами по потерям и времени. Кампании и параметры — кнопками в боте, реальные обмены только с подтверждением | ✅ готов, ждёт ключей |
 | `funding_monitor.py` | Фандинг пробил порог (ниже минусового или выше плюсового) перед расчётом. Токены и настройки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
 
 Вспомогательные скрипты:
@@ -40,7 +41,7 @@
 
 **Поддерживаемые биржи** (`utils/exchanges.py`, фабрика `get_exchange_api()`):
 Bybit, Binance, OKX, Bitget, BingX, Gate, Hyperliquid, Asterdex.
-Используются только публичные read-only эндпоинты.
+Используются только публичные read-only эндпоинты. Исключение — `launchx_okx` (реальные обмены на отдельном кошельке, см. ниже).
 
 ---
 
@@ -85,6 +86,9 @@ TELEGRAM_TRACKER_BOT_TOKEN=...        TELEGRAM_TRACKER_CHAT_IDS=123...,456...
 EARN_TRACKER_BOT_TOKEN=...            EARN_TRACKER_CHAT_IDS=123...
 SUPPORT_BOT_TOKEN=...                 SUPPORT_BOT_CHAT_IDS=123...
 ANTHROPIC_API_KEY=...                 # (позже) разбор свободных запросов support_bot через Claude
+LAUNCHX_BOT_TOKEN=...                 LAUNCHX_CHAT_IDS=123...
+OKX_DEX_API_KEY=...  OKX_DEX_SECRET_KEY=...  OKX_DEX_PASSPHRASE=...  OKX_DEX_PROJECT_ID=...   # web3.okx.com → Developer Portal
+LAUNCHX_WALLET_PRIVATE_KEY=...        # ОТДЕЛЬНЫЙ кошелёк под кампании; в Azure уходит как secureValue
 FUNDING_BOT_TOKEN=...
 TELEGRAM_CHAT_ID=123...,-100...       # чаты для алертов фандинга; личные (id > 0) = кто может управлять ботом
 ```
@@ -273,6 +277,24 @@ USDC-перпы Bybit/Bitget — `BTCPERP`, остальные — `BTCUSDT`. О
 
 **MongoDB** (база `support_bot`): `tasks` (задачи и что уже видели), `requests`, `settings`.
 
+### 🚀 LaunchX OKX (кампании OKX Boost · X Launch)
+
+Свой бот `LAUNCHX_BOT_TOKEN`, управляет только владелец (`LAUNCHX_CHAT_IDS`). Круг — купить токен кампании за стейбл
+через OKX DEX Aggregator и сразу продать обратно; в зачёт кампании идут обе стороны.
+
+- `/campaigns` → карточка кампании: 🎯 цель, ✋ набрано руками, 💵 круг, 📉 макс. цена круга, 🛑 стопы (% и $),
+  ⏰ конец (время Киева), ↔️ проскальзывание, ⏱ пауза, 🪙 стейбл (USDT / USD₮0 / USDC) — всё кнопками.
+- 💱 **Котировка** — цена круга $20…$500 без сделок; 👛 **Кошелёк** — балансы OKB/стейблов/токена.
+- 🧪 **Проверка ×5** — пять кругов на реальных котировках, ничего не подписывается.
+- 🚀 **1 реальный круг** (проверить, что «My trading vol.» на странице кампании растёт) и 🚀 **Live до цели** —
+  только после экрана подтверждения. ⏹ **Стоп** / `/stop` — круг, который идёт, доводится до продажи.
+- Защита: круг дороже лимита, honeypot, налог токена, большое влияние на цену — пропуск; стоп по потерям,
+  за 30 мин до конца, после 5 ошибок подряд; approve ровно на сумму круга; транзакция проверяется перед подписью
+  (наш кошелёк, без списания OKB, не больше запрошенного); суммы — по факту балансов, газ — из квитанций.
+- Продажа не прошла — стоп и кнопка «💸 Продать остаток». После перезапуска контейнера прогон сам не продолжается.
+
+**MongoDB** (база `launchx_trader`): `campaigns`, `rounds` (журнал), `settings`. Кампания STRN (Saturn) создаётся при первом запуске.
+
 ### 🟢 Funding Monitor
 
 Свой бот `FUNDING_BOT_TOKEN`, алерты — во все чаты `TELEGRAM_CHAT_ID`. Управлять может только владелец
@@ -342,6 +364,7 @@ mainproject/
     │   ├── main.py          # точка входа
     │   ├── volume_tracker.py, volume_bot.py, telegram_tracker.py, tracker_bot.py, earn_tracker.py, funding_monitor.py
     │   ├── support_bot.py
+    │   ├── launchx_okx_trader.py, launchx_okx_bot.py   # OKX X Launch: логика и бот
     │   ├── setup_accounts.py, test_notification.py
     │   └── utils/
     │       ├── exchanges.py     # ExchangeAPI + адаптеры бирж

@@ -22,8 +22,13 @@ def generate_yaml(template_path, env_path, output_path, acr_password):
         "FUNDING_BOT_TOKEN", "TELEGRAM_CHAT_ID",
         "TELEGRAM_TRACKER_BOT_TOKEN", "TELEGRAM_TRACKER_CHAT_IDS",
         "EARN_TRACKER_BOT_TOKEN", "EARN_TRACKER_CHAT_IDS",
-        "SUPPORT_BOT_TOKEN", "SUPPORT_BOT_CHAT_IDS", "ANTHROPIC_API_KEY"
+        "SUPPORT_BOT_TOKEN", "SUPPORT_BOT_CHAT_IDS", "ANTHROPIC_API_KEY",
+        "LAUNCHX_BOT_TOKEN", "LAUNCHX_CHAT_IDS", "XLAYER_RPC_URL",
+        "OKX_DEX_API_KEY", "OKX_DEX_SECRET_KEY", "OKX_DEX_PASSPHRASE", "OKX_DEX_PROJECT_ID",
+        "LAUNCHX_WALLET_PRIVATE_KEY"
     ]
+    # Ключ кошелька и секреты OKX — secureValue: не показываются в свойствах контейнера в портале Azure
+    secure_vars = {"LAUNCHX_WALLET_PRIVATE_KEY", "OKX_DEX_SECRET_KEY", "OKX_DEX_PASSPHRASE"}
     
     final_env = []
     # Add defaults
@@ -34,7 +39,7 @@ def generate_yaml(template_path, env_path, output_path, acr_password):
     for var in env_vars:
         val = os.getenv(var)
         if val:
-            final_env.append({"name": var, "value": val})
+            final_env.append({"name": var, ("secureValue" if var in secure_vars else "value"): val})
             
     # Update config
     config['properties']['containers'][0]['properties']['environmentVariables'] = final_env

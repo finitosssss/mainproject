@@ -18,6 +18,8 @@ mainproject-main/
     │   ├── telegram_tracker.py # Telethon user-аккаунты слушают сообщения от target-аккаунтов → алерт ботом
     │   ├── tracker_bot.py    # команды бота трекера: вход в аккаунт (номер → код → 2FA), аккаунты и цели кнопками
     │   ├── support_bot.py    # бот-помощник: наблюдения (библиотека WATCHERS), /tasks, /add; задачи «до даты» удаляются сами
+    │   ├── launchx_okx_trader.py # OKX X Launch: круги «купить → продать» через OKX DEX API (X Layer), стопы, журнал
+    │   ├── launchx_okx_bot.py    # бот LaunchX: карточка кампании кнопками, проверка, 🚀 реальные круги с подтверждением
     │   ├── earn_tracker.py   # сводки Earn утром/вечером + позиции Earn/хедж (/add) → алерты чистой доходности и фандинга
     │   ├── setup_accounts.py # CLI: добавить Telethon-аккаунт (логин, session_string → MongoDB)
     │   ├── test_notification.py # ручная проверка отправки алерта
@@ -38,7 +40,7 @@ mainproject-main/
     └── aci_template.yaml
 ```
 
-Включение/выключение ботов — комментарии в `asyncio.gather()` в `main.py`. Сейчас работают все пять: `volume_tracker`, `telegram_tracker`, `earn_tracker`, `funding_monitor`, `support_bot`.
+Включение/выключение ботов — комментарии в `asyncio.gather()` в `main.py`. Сейчас работают все шесть: `volume_tracker`, `telegram_tracker`, `earn_tracker`, `funding_monitor`, `support_bot`, `launchx_okx`.
 
 ## Конфигурация
 
@@ -48,7 +50,8 @@ mainproject-main/
 - `funding_monitor`: настройки — документ `_id: "settings"` в `funding_monitor_collection` (`global_tracking`, `defaults`, `antispam`), токены — `funding_monitor_tokens` (пишет бот), инциденты — `funding_monitor_state`. Бот `FUNDING_BOT_TOKEN`, алерты во все `TELEGRAM_CHAT_ID`, команды принимаются только от пользователей, чьи личные чаты (id > 0) есть в `TELEGRAM_CHAT_ID`. Порог со знаком: минус — сигнал ниже, плюс — выше.
 - `support_bot`: база `support_bot` (`tasks`, `requests`, `settings`), бот `SUPPORT_BOT_TOKEN` → `SUPPORT_BOT_CHAT_IDS`. Новый тип наблюдения — подкласс `Watcher` (fetch → Item с уникальным key, render_new, render_short) + запись в `WATCHERS`. Источники Bybit Token Splash и OKX Flash Earn — недокументированные внутренние API сайтов (`api2.bybit.com`, `okx.com/priapi`). `ANTHROPIC_API_KEY` (когда появится) — для разбора свободных запросов.
 - `telegram_tracker`: база `tg_message_tracker`: `tracker_accounts` (`_id` = Telegram ID; `api_id`, `api_hash`, `session_string` — полный доступ к аккаунтам владельца, никогда не выводить), `tracker_targets` (`_id` = ник в нижнем регистре), `tracker_alerts` (алерт → аккаунт/отправитель для «↩️ Ответить», 7 дней), `message_tracker` → `{_id: "settings"}`. Алерты — HTML через Bot API (не Markdown: он съедал `_` в никах). Старый документ с `ObjectId` и массивами `accounts`/`targets` удалён 2026-12-04 после переноса. Аккаунты подхватываются на ходу (раз в минуту). Не подключаться к сессиям аккаунтов с локальной машины, пока работает прод — Telegram может сбросить сессию (`AUTH_KEY_DUPLICATED`).
-- **`.env`** в корне репозитория (модули грузят его как `../../.env` от `src/`). Ключевые переменные: `MONGO_URI`, токены ботов `*_TOKEN`, чаты `*_CHAT_IDS` / `TELEGRAM_CHAT_ID`, `TELEGRAM_TRACKER_BOT_TOKEN`, `TELEGRAM_TRACKER_CHAT_IDS`, `EARN_TRACKER_BOT_TOKEN`, `EARN_TRACKER_CHAT_IDS`, `VOLUME_TRACKER_ADMIN_IDS`.
+- `launchx_okx`: база `launchx_trader` — `campaigns` (`_id` = символ токена; параметры кампании, служебное `_state`: `running`, `stuck_raw`), `rounds` (журнал кругов/пропусков/ошибок, `mode` dry-run|live — по нему считается набранный объём), `settings`. Бот `LAUNCHX_BOT_TOKEN` → `LAUNCHX_CHAT_IDS`. Ключи `OKX_DEX_*` (котировки/сборка транзакций, деньги переводить не могут), `LAUNCHX_WALLET_PRIVATE_KEY` — отдельный кошелёк, в ACI уходит как `secureValue`. API v6: пути и подпись сверены с официальным SDK `okx/okx-dex-sdk`. Параметры кампании перечитываются каждый круг. После перезапуска контейнера прогон не продолжается сам.
+- **`.env`** в корне репозитория (модули грузят его как `../../.env` от `src/`). Ключевые переменные: `MONGO_URI`, токены ботов `*_TOKEN`, чаты `*_CHAT_IDS` / `TELEGRAM_CHAT_ID`, `TELEGRAM_TRACKER_BOT_TOKEN`, `TELEGRAM_TRACKER_CHAT_IDS`, `EARN_TRACKER_BOT_TOKEN`, `EARN_TRACKER_CHAT_IDS`, `VOLUME_TRACKER_ADMIN_IDS`, `LAUNCHX_BOT_TOKEN`, `LAUNCHX_CHAT_IDS`, `OKX_DEX_API_KEY` / `OKX_DEX_SECRET_KEY` / `OKX_DEX_PASSPHRASE` / `OKX_DEX_PROJECT_ID`, `LAUNCHX_WALLET_PRIVATE_KEY`.
 - Новая переменная окружения должна попасть в три места: код (`os.getenv`), `.env` и список `env_vars` в `generate_aci_yaml.py` — иначе в Azure её не будет.
 
 ## Локальный запуск
@@ -74,7 +77,7 @@ bash setup_venv.sh                 # один раз: .venv на Python 3.12 + �
 - Никогда не выводить, не логировать и не коммитить значения из `.env`, `session_string`, `api_hash`, токены ботов и API-ключи бирж. Проверять ключи — только «задан/не задан».
 - `*.session` (сессии Telethon) — в `.gitignore`, не трогать и не коммитить.
 - Перед коммитом проверять diff на вшитые токены, ID чатов и строки сессий.
-- Проект только мониторит рынок: ордеров и выводов в коде нет, приватных API-ключей бирж проект не использует. Если задача требует торговли или перевода средств — сначала обсудить с владельцем, по умолчанию dry-run.
+- Проект в основном мониторит рынок: выводов в коде нет, приватных API-ключей бирж проект не использует. Исключение — `launchx_okx` (решение владельца 2026-12-09): реальные обмены на одном отдельном кошельке, запускаются **только владельцем из бота** с подтверждением; самому не запускать live/approve/swap и не подписывать транзакции. Мультикошельки и обход антифрода кампаний не делать. Любая другая торговля или перевод средств — сначала обсудить с владельцем, по умолчанию dry-run.
 - Сеть к биржам — только публичные/read-only эндпоинты; учитывать rate limit (429/418) и не долбить API в цикле без задержек.
 
 ## Стиль кода
