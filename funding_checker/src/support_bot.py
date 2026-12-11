@@ -559,8 +559,9 @@ class OkxXLaunch(Watcher):
     def promo(self, item: Item) -> dict:
         p, t = item.data, item.data.get("times") or {}
         name = str(p.get("name") or p.get("homeName") or "?").strip()
-        return {"title": f"OKX X Launch: {name}", "notion_name": None,      # формат для Notion владелец даст позже
-                "exchange": None,                                           # один кошелёк — без выбора аккаунтов
+        token = str((p.get("reward") or {}).get("token") or name).strip()
+        return {"title": f"OKX X Launch: {name}", "notion_name": f"X Launch OKX {token}", "kind": "xlaunch",
+                "exchange": "X Launch",
                 "start": first_ts(t.get("joinStartTime")), "end": first_ts(t.get("joinEndTime")),
                 "result": first_ts(t.get("claimStartTime")), "result_date_only": False,
                 "url": f"{self.PAGE}/{p.get('navName') or ''}"}
@@ -658,7 +659,7 @@ def new_task(watcher: Watcher, task_id: Optional[str] = None, name: Optional[str
 # ---------------------------------------------------------------- «Участвую»
 
 PROMO_PREFIX = {"bybit_token_splash": "bts", "okx_flash_earn": "ofe", "okx_x_launch": "oxl"}
-ACCOUNT_EXCHANGES = ["Bybit", "OKX"]
+ACCOUNT_EXCHANGES = ["Bybit", "OKX", "X Launch"]
 REMIND_BEFORE_FINISH_MIN = 60
 RESULT_DAY_REMIND_HOUR = 10          # итоги без точного времени (OKX Flash Earn) — напоминание в 10:00 по Киеву
 REMIND_LATE_LIMIT_MS = 12 * 3600_000  # бот лежал дольше — старое напоминание уже не шлём
@@ -1093,7 +1094,8 @@ class SupportBot:
             toggles = [(("✅ " if n in draft else "▫️ ") + n, cb("t", str(i))) for i, n in enumerate(names)]
             text = (promos.view(doc) + f"\n\n👥 <b>Аккаунты {html.escape(doc.get('exchange') or '')}</b> — "
                     f"отметьте, кто участвует (выбрано {len(draft)} из {len(names)}), и нажмите «Готово»")
-            return text, kb(rows(toggles, 2) + [[("☑️ Выбрать все", cb("A")), ("▫️ Снять все", cb("N"))],
+            per_row = 3 if all(len(n) <= 12 for n in names) else 2           # короткие имена — по три в ряд
+            return text, kb(rows(toggles, per_row) + [[("☑️ Выбрать все", cb("A")), ("▫️ Снять все", cb("N"))],
                                                 [("✅ Готово", cb("d")), ("✖️ Отмена", cb("c"))]])
         return promos.view(doc), kb([promos.buttons(doc, cb)] + back)
 
@@ -1104,7 +1106,7 @@ class SupportBot:
         if exchange not in accounts:
             lines = ["👥 <b>Аккаунты</b> — их отмечаю галочками после «✅ Участвую»"]
             lines += [f"• {ex}: {len(accounts[ex])}" for ex in ACCOUNT_EXCHANGES]
-            return "\n".join(lines), kb([[(f"{ex} ({len(accounts[ex])})", f"ac|E|{ex}") for ex in ACCOUNT_EXCHANGES]])
+            return "\n".join(lines), kb([[(f"{ex} ({len(accounts[ex])})", f"ac|E|{ex}")] for ex in ACCOUNT_EXCHANGES])
         names = accounts[exchange]
         text = (f"👥 <b>Аккаунты {exchange}</b> ({len(names)})\n" + ("\n".join(f"• {html.escape(n)}" for n in names) or "пусто")
                 + "\n\n<i>Нажмите на аккаунт, чтобы удалить его.</i>")

@@ -104,6 +104,16 @@ def plan_entries(promo: dict) -> List[Tuple[str, str]]:
     if promo.get("accounts"):
         name += " + аккаунты " + ", ".join(promo["accounts"])
     start, end, result = (int(promo.get(k) or 0) for k in ("start", "end", "result"))
+    if promo.get("kind") == "xlaunch":           # формат владельца для OKX X Launch (2026-12-11)
+        out = []
+        if start and end:
+            out.append(("tasks_top", f"{fmt_day(start)}-{fmt_day(end)} {name}"))
+        if end:
+            out.append(("tasks", f"{fmt_day(end)} утро последний день {name} + последняя торговля до "
+                                 f"{datetime.fromtimestamp(end / 1000, KYIV).strftime('%H %M')}"))
+        if result:
+            out.append(("tasks", f"{fmt_day_time(result)} награды {name}"))
+        return out
     out = []
     top = promo.get("top_mult")
     if top and top.get("spans"):     # в самый верх Tasks: дни максимального множителя
