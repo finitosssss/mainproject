@@ -1,8 +1,8 @@
 """Earn Tracker — фарм процентов Simple Earn с хеджем шортом.
 
 1) Сводки утром и вечером (по умолчанию 08:00 и 18:00 по Киеву): топ-N токенов с наибольшей разницей
-   ставок Simple Earn (гибкие продукты) между Binance, Bybit и OKX, фандинг перпа на бирже с лучшей
-   ставкой и блок «Ваши позиции».
+   ставок Simple Earn (гибкие продукты) между Binance, Bybit и OKX, под каждым — текущий фандинг перпа
+   на Binance, OKX и Bybit, и блок «Ваши позиции».
 2) Позиции — токены, где держите Earn и шорт-хедж (команда /add). Алерты только по ним:
    • чистая доходность = ставка Earn + фандинг шорта в годовых — ниже порога (по умолчанию 0%).
      Подтверждение проверками, повтор со звуком только при заметном ухудшении, тихое «✅» при восстановлении;
@@ -71,7 +71,7 @@ SCHEMA: Dict[str, Tuple[str, object]] = {
     "evening_enabled":           ("digest.evening.enabled", True),
     "evening_time":              ("digest.evening.time", "18:00"),
     "timezone":                  ("digest.timezone", "Europe/Kyiv"),
-    "top_n":                     ("digest.top_n", 10),
+    "top_n":                     ("digest.top_n", 5),
     "min_best_apr":              ("digest.min_best_apr", 20.0),
     "check_interval_sec":        ("positions.check_interval_sec", 60),
     "confirm_checks":            ("positions.confirm_checks", 2),
@@ -83,6 +83,9 @@ SCHEMA: Dict[str, Tuple[str, object]] = {
     "funding_window_min":        ("positions.funding_window_min", 10),
     "funding_rearm_ratio":       ("positions.funding_rearm_ratio", 0.2),
 }
+# Биржи, чей текущий фандинг показывается под каждым токеном в сводке
+DIGEST_FUNDING_EXCHANGES = ["Binance", "OKX", "Bybit"]
+
 DEFAULT_SETTINGS = {key: default for key, (_, default) in SCHEMA.items()}
 
 
@@ -742,18 +745,22 @@ class EarnTracker:
                 rows.append((token, s))
         rows.sort(key=lambda r: r[1].diff, reverse=True)
         rows = rows[:max(1, min(50, st["top_n"]))]
-        fundings = await asyncio.gather(*(self._safe_funding(s.best_ex, t) for t, s in rows))
+        fundings = await asyncio.gather(*(self._safe_funding(ex, t) for t, _ in rows for ex in DIGEST_FUNDING_EXCHANGES))
+        n = len(DIGEST_FUNDING_EXCHANGES)
 
         blocks, tiered = [], False
-        for i, ((token, s), f) in enumerate(zip(rows, fundings), 1):
+        for i, (token, s) in enumerate(rows, 1):
             parts = []
             for ex, rate in sorted(s.rates.items(), key=lambda kv: kv[1].apr, reverse=True):
                 mark = "🟢 " if ex == s.best_ex else "🔴 " if ex == s.worst_ex else ""
                 star = "*" if rate.cap else ""
                 tiered |= bool(rate.cap)
                 parts.append(f"{mark}{ex} {_pct(rate.apr)}{star}")
-            fund = f"фандинг {s.best_ex}: {fmt_funding(f)}" if f else f"перпа на {s.best_ex} нет"
-            blocks.append(f"{i}. <b>{html.escape(token)}</b> — {s.diff:.0f} п.п.\n   {' · '.join(parts)}\n   {fund}")
+            fund = "\n".join(
+                f"   {ex}: {fmt_funding(f) if f else 'перпа нет'}"
+                for ex, f in zip(DIGEST_FUNDING_EXCHANGES, fundings[(i - 1) * n:i * n]))
+            blocks.append(f"{i}. <b>{html.escape(token)}</b> — {s.diff:.0f} п.п.\n   {' · '.join(parts)}\n"
+                          f"   📉 фандинг:\n{fund}")
         if not blocks:
             blocks.append(f"Нет токенов с лучшей ставкой ≥ {st['min_best_apr']:g}%")
         if tiered:
