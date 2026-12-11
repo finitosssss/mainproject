@@ -332,12 +332,21 @@ class BybitTokenSplash(Watcher):
         lines.append(f"🔗 https://www.bybit.com/en/trade/spot/token-splash/detail?code={html.escape(item.key)}")
         return "\n".join(lines)
 
+    @staticmethod
+    def reward_tokens(p: dict) -> List[str]:
+        d = p.get("_detail") or {}
+        out = [p.get("prizeToken") or p.get("token") if p.get("totalPrizePool") else None,
+               p.get("awardToken") if p.get("prizePool") else None, d.get("tradePrizeToken")]
+        return list(dict.fromkeys(str(t).strip() for t in out if t and str(t).strip()))
+
     def promo(self, item: Item) -> dict:
         token = str(item.data.get("token") or "?")
         start, end, result = self._dates(item.data)
         return {"title": f"Bybit Token Splash: {token}", "notion_name": f"TokenSplash Bybit {token}", "exchange": "Bybit",
                 "start": start, "end": end, "result": result, "result_date_only": False,
                 "top_mult": self.top_multiplier(item.data), "streak_mult": self.streak(item.data),
+                "token": token, "reward_tokens": self.reward_tokens(item.data) or [token], "hash_exchange": "Bybit",
+                "rewards_prefix": "bybit", "last_day_line": True,
                 "url": f"https://www.bybit.com/en/trade/spot/token-splash/detail?code={item.key}"}
 
     def render_short(self, item: Item) -> str:
@@ -450,13 +459,17 @@ class OkxFlashEarn(Watcher):
             coins = list(dict.fromkeys(str(p.get("instName") or "?").split("-")[0] for p in a.get("relatedPairs") or []))
             coins = coins or [str(a.get("prizePoolCurrency") or "?")]
             title, url = f"OKX Flash Earn: {self._pairs(a)}", (a.get("_detail") or {}).get("shortLink") or self.PAGE
+            rewards = [str(a.get("prizePoolCurrency") or "")]
         else:
             coins = list(dict.fromkeys(str(r.get("currencyName") or "?") for r in a.get("rewardDetails") or [])) or ["?"]
             title, url = f"OKX Flash Earn (стейкинг): {self._rewards(a)}", self.PAGE
+            rewards = list(coins)
         return {"title": title, "notion_name": f"Flash Earn OKX {'/'.join(coins)}", "exchange": "OKX", "start": start, "end": end,
                 "result": result, "result_date_only": True, "url": url,
                 "top_mult": self.top_multiplier(a) if a["_kind"] == "trade" else None,
-                "streak_mult": self.streak(a) if a["_kind"] == "trade" else None}
+                "streak_mult": self.streak(a) if a["_kind"] == "trade" else None,
+                "token": "/".join(coins), "reward_tokens": [t for t in rewards if t and t != "?"], "hash_exchange": "OKX",
+                "rewards_prefix": "okx", "last_day_line": a["_kind"] == "trade"}
 
     def render_short(self, item: Item) -> str:
         a = item.data
@@ -561,7 +574,8 @@ class OkxXLaunch(Watcher):
         name = str(p.get("name") or p.get("homeName") or "?").strip()
         token = str((p.get("reward") or {}).get("token") or name).strip()
         return {"title": f"OKX X Launch: {name}", "notion_name": f"X Launch OKX {token}", "kind": "xlaunch",
-                "exchange": "X Launch",
+                "exchange": "X Launch", "token": token, "reward_tokens": [token], "hash_exchange": "OKX",
+                "rewards_prefix": "x launch okx", "last_day_line": False,
                 "start": first_ts(t.get("joinStartTime")), "end": first_ts(t.get("joinEndTime")),
                 "result": first_ts(t.get("claimStartTime")), "result_date_only": False,
                 "url": f"{self.PAGE}/{p.get('navName') or ''}"}
@@ -711,6 +725,10 @@ class Promos:
         changed = accounts != list(doc.get("accounts") or [])
         await self.store.update_promo(pid, {"accounts": accounts})
         doc["accounts"] = accounts
+        if changed and doc.get("rewards_block") and self.plans:
+            if not await self.plans.remove([doc["rewards_block"]]):      # перепишется в tick с новыми аккаунтами
+                await self.store.update_promo(pid, {"rewards_block": None, "rewards_written": False})
+                doc.update(rewards_block=None, rewards_written=False)
         if changed and doc.get("notion_blocks") and self.plans:
             left = await self.plans.remove(doc["notion_blocks"])
             if left:
@@ -738,20 +756,43 @@ class Promos:
     async def write_notion(self, doc: dict):
         if not doc.get("notion_name") or not self.plans:
             return
+        hashes = list(doc.get("hash_blocks") or [])
+        blocks: List[str] = []
         try:
-            blocks, err = await self.plans.add_promo(doc), None
+            blocks = await self.plans.add_promo(doc, self.clock() * 1000)
+            if not hashes:                     # Hash пишем один раз: там владелец потом правит цифры руками
+                hashes = await self.plans.add_hash(doc)
+            err = None
         except Exception as e:
             logger.warning(f"Support bot: Notion не записан ({doc['_id']}): {e}")
+            await self.plans.remove(blocks)    # не оставляем половину
             blocks, err = [], str(e)[:200]
-        doc.update(notion_blocks=blocks, notion_error=err)
-        await self.store.update_promo(doc["_id"], {"notion_blocks": blocks, "notion_error": err})
+        fields = {"notion_blocks": blocks, "hash_blocks": hashes, "notion_error": err}
+        doc.update(fields)
+        await self.store.update_promo(doc["_id"], fields)
+
+    async def write_rewards(self, doc: dict):
+        """После финиша — строка в Rewards waiting (одна на акцию)."""
+        if not self.plans or doc.get("rewards_block") or not doc.get("notion_name"):
+            return
+        try:
+            bid = await self.plans.add_rewards(doc)
+        except Exception as e:
+            logger.warning(f"Support bot: Rewards waiting не записан ({doc['_id']}): {e}")
+            await self.store.update_promo(doc["_id"], {"rewards_try_at": self.clock()})
+            return
+        await self.store.update_promo(doc["_id"], {"rewards_block": bid, "rewards_written": True})
+        doc.update(rewards_block=bid, rewards_written=True)
 
     async def leave(self, pid: str) -> Optional[dict]:
         doc = await self.store.get_promo(pid)
         if not doc:
             return None
-        left = await self.plans.remove(doc.get("notion_blocks") or []) if self.plans else list(doc.get("notion_blocks") or [])
-        fields = {"status": "seen", "notion_blocks": left, "accounts": [], "draft_accounts": [],
+        ids = list(doc.get("notion_blocks") or []) + list(doc.get("hash_blocks") or []) + \
+            ([doc["rewards_block"]] if doc.get("rewards_block") else [])
+        left = await self.plans.remove(ids) if self.plans else ids
+        fields = {"status": "seen", "notion_blocks": left, "hash_blocks": [], "rewards_block": None,
+                  "rewards_written": False, "accounts": [], "draft_accounts": [],
                   "notion_error": "не удалось удалить строки из Notion — удалите вручную" if left else None}
         await self.store.update_promo(pid, fields)
         doc.update(fields)
@@ -764,7 +805,8 @@ class Promos:
             return "⚠️ " + html.escape(doc["notion_error"]) if doc.get("notion_error") else ""
         line = "✅ <b>Участвую</b>"
         if doc.get("notion_blocks"):
-            line += f" · 📝 в Notion: {len(doc['notion_blocks'])} стр."
+            n = len(doc["notion_blocks"]) + len(doc.get("hash_blocks") or []) + (1 if doc.get("rewards_block") else 0)
+            line += f" · 📝 в Notion: {n} стр."
         elif doc.get("notion_error"):
             line += f"\n⚠️ Notion: {html.escape(doc['notion_error'])}"
         elif not doc.get("notion_name"):
@@ -796,6 +838,9 @@ class Promos:
             pid, title = doc["_id"], html.escape(doc.get("title") or "")
             end, result = int(doc.get("end") or 0), int(doc.get("result") or 0)
             link = f"\n🔗 {html.escape(doc['url'])}" if doc.get("url") else ""
+            if (end and now >= end and not doc.get("rewards_written") and doc.get("notion_blocks")
+                    and now / 1000 - float(doc.get("rewards_try_at") or 0) >= 600):
+                await self.write_rewards(doc)
             if end and not doc.get("reminded_finish") and now >= end - REMIND_BEFORE_FINISH_MIN * 60_000:
                 if now < end:
                     await self.send(f"⏰ <b>Через {max(1, round((end - now) / 60_000))} мин финиш</b>: {title}\n"
