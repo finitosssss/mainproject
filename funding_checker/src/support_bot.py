@@ -27,7 +27,7 @@ import html
 import time
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
@@ -105,6 +105,38 @@ def date_lines(start: int, end: int, result: int, result_label: str, result_date
     if result:
         lines.append(f"🏆 {result_label}: {fmt_d(result) if result_date_only else fmt_dt(result)}")
     return lines
+
+
+def top_multiplier(days: List[Tuple[date, float]]) -> Optional[dict]:
+    """Дни с самым высоким множителем: {"mult": 2.0, "spans": [["2026-12-09", "2026-12-10"], …]} (подряд идущие —
+    одним диапазоном). None — если данных нет или множитель везде ×1."""
+    days = sorted(days)
+    if not days or max(m for _, m in days) <= 1:
+        return None
+    top = max(m for _, m in days)
+    groups: List[List[date]] = []
+    for d in (d for d, m in days if m == top):
+        if groups and (d - groups[-1][-1]).days == 1:
+            groups[-1].append(d)
+        else:
+            groups.append([d])
+    return {"mult": top, "spans": [[g[0].isoformat(), g[-1].isoformat()] for g in groups]}
+
+
+def top_multiplier_line(top: Optional[dict]) -> str:
+    """«🚀 Макс. множитель ×2: 09.12–10.12»; пусто — множителя нет."""
+    if not top:
+        return ""
+    fmt = lambda iso: date.fromisoformat(iso).strftime("%d.%m")
+    spans = [fmt(a) + (f"–{fmt(b)}" if b != a else "") for a, b in top["spans"]]
+    return f"🚀 Макс. множитель ×{top['mult']:g}: {', '.join(spans)}"
+
+
+def _float(x) -> Optional[float]:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
 
 
 def date_short(start: int, end: int, result: int, result_label: str) -> str:
@@ -198,9 +230,28 @@ class BybitTokenSplash(Watcher):
     about = "новые кампании Token Splash на Bybit"
     URL = "https://api2.bybit.com/spot/api/deposit-activity/v2/project/ongoing/projectList"
     DETAIL_URL = "https://api2.bybit.com/spot/api/deposit-activity/v2/project/detail"
+    WEIGHT_URL = "https://api2.bybit.com/spot/api/deposit-activity/v1/project/weightConfig"   # множители по дням
 
     def __init__(self):
         self.details = DetailCache(self._load_detail)
+        self.weights = DetailCache(self._load_weights)
+
+    async def _load_weights(self, code: str) -> dict:
+        data = await get_json(self.WEIGHT_URL, {"projectCode": code})
+        if not isinstance(data, dict) or data.get("ret_code") != 0:
+            raise RuntimeError(f"ret_code={data.get('ret_code') if isinstance(data, dict) else '?'}")
+        return data.get("result") or {}
+
+    @staticmethod
+    def top_multiplier(p: dict) -> Optional[dict]:
+        """dailyWeightConfig: {"2026-12-09": "1.3", …} — множитель объёма по датам."""
+        days = []
+        for d, m in ((p.get("_weights") or {}).get("dailyWeightConfig") or {}).items():
+            try:
+                days.append((date.fromisoformat(str(d)), float(m)))
+            except (TypeError, ValueError):
+                pass
+        return top_multiplier(days)
 
     async def _load_detail(self, code: str) -> dict:
         data = await get_json(self.DETAIL_URL, {"projectCode": code})
@@ -214,8 +265,10 @@ class BybitTokenSplash(Watcher):
             raise RuntimeError(f"ответ Bybit: ret_code={data.get('ret_code') if isinstance(data, dict) else '?'}")
         items = [Item(str(p["code"]), dict(p)) for p in (data.get("result") or []) if isinstance(p, dict) and p.get("code")]
         self.details.keep({i.key for i in items})
-        for i in items:       # даты старта/итогов есть только в детальной карточке
+        self.weights.keep({i.key for i in items})
+        for i in items:       # даты старта/итогов есть только в детальной карточке, множители — в weightConfig
             i.data["_detail"] = await self.details.get(i.key, "Bybit Token Splash")
+            i.data["_weights"] = await self.weights.get(i.key, "Bybit Token Splash (множители)")
         return items
 
     @staticmethod
@@ -248,6 +301,8 @@ class BybitTokenSplash(Watcher):
             lines.append(f"🪙 Активы: {html.escape(', '.join(map(str, p['tokenList'])))}")
         start, end, result = self._dates(p)
         lines += date_lines(start, end, result, "Результаты")
+        if mult := top_multiplier_line(self.top_multiplier(p)):
+            lines.append(mult)
         apply_end = first_ts(p.get("applyEnd"))
         if apply_end and apply_end != end:
             lines.append(f"⏳ Регистрация до {fmt_dt(apply_end)}")
@@ -261,6 +316,7 @@ class BybitTokenSplash(Watcher):
         start, end, result = self._dates(item.data)
         return {"title": f"Bybit Token Splash: {token}", "notion_name": f"TokenSplash Bybit {token}",
                 "start": start, "end": end, "result": result, "result_date_only": False,
+                "top_mult": self.top_multiplier(item.data),
                 "url": f"https://www.bybit.com/en/trade/spot/token-splash/detail?code={item.key}"}
 
     def render_short(self, item: Item) -> str:
@@ -327,10 +383,27 @@ class OkxFlashEarn(Watcher):
         end = first_ts(a.get("endTime"), d.get("endTime"))
         return first_ts(a.get("startTime"), d.get("startTime")), end, end + DAY_MS if end else 0
 
+    @staticmethod
+    def top_multiplier(a: dict) -> Optional[dict]:
+        """timeCoefficients: [{"date": 1, "mult": "2"}, …] — множитель за N-й день кампании (день 1 = дата старта, UTC)."""
+        d = a.get("_detail") or {}
+        start = first_ts(a.get("startTime"), d.get("startTime"))
+        if not start:
+            return None
+        day1 = datetime.fromtimestamp(start / 1000, timezone.utc).date()
+        days = []
+        for c in d.get("timeCoefficients") or []:
+            n, m = _float(c.get("date")), _float(c.get("mult"))
+            if n is not None and m is not None:
+                days.append((day1 + timedelta(days=int(n) - 1), m))
+        return top_multiplier(days)
+
     async def render_new(self, item: Item) -> str:
         a = item.data
         dates = date_lines(*self._dates(a), "Результаты", result_date_only=True)
         if a["_kind"] == "trade":
+            if mult := top_multiplier_line(self.top_multiplier(a)):
+                dates.append(mult)
             link = (a.get("_detail") or {}).get("shortLink") or self.PAGE
             section = self.SECTION.get(a.get("tradexSection"), a.get("tradexSection") or "")
             soon = " · ⏳ скоро старт" if a.get("status") == "UPCOMING" else ""
@@ -355,7 +428,8 @@ class OkxFlashEarn(Watcher):
             coins = list(dict.fromkeys(str(r.get("currencyName") or "?") for r in a.get("rewardDetails") or [])) or ["?"]
             title, url = f"OKX Flash Earn (стейкинг): {self._rewards(a)}", self.PAGE
         return {"title": title, "notion_name": f"Flash Earn OKX {'/'.join(coins)}", "start": start, "end": end,
-                "result": result, "result_date_only": True, "url": url}
+                "result": result, "result_date_only": True, "url": url,
+                "top_mult": self.top_multiplier(a) if a["_kind"] == "trade" else None}
 
     def render_short(self, item: Item) -> str:
         a = item.data

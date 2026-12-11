@@ -103,6 +103,11 @@ def plan_entries(promo: dict) -> List[Tuple[str, str]]:
         return []
     start, end, result = (int(promo.get(k) or 0) for k in ("start", "end", "result"))
     out = []
+    top = promo.get("top_mult")
+    if top and top.get("spans"):     # в самый верх Tasks: дни максимального множителя
+        day = lambda iso: datetime.fromisoformat(iso).strftime("%d.%m.%y")
+        spans = ", ".join(day(a) + (f"-{day(b)}" if b != a else "") for a, b in top["spans"])
+        out.append(("tasks_top", f"{spans} максимальный множитель x{float(top['mult']):g} {name}"))
     if start and end:
         out.append(("everyday", f"{fmt_day(start)}-{fmt_day(end)} {name}"))
     if end:
@@ -152,7 +157,11 @@ class NotionPlans:
         try:
             for section, text in plan_entries(promo):
                 blocks = await self.api.children(self.page_id)
-                anchor = find_anchor(blocks, section, date_key(text))
+                if section == "tasks_top":           # сразу под заголовком Tasks
+                    section, key = "tasks", (0, 0, 0, 0, 0)
+                else:
+                    key = date_key(text)
+                anchor = find_anchor(blocks, section, key)
                 if anchor is None:
                     raise NotionError(f"на странице нет раздела «{section.capitalize()}»")
                 res = await self.api.append_after(self.page_id, anchor, [todo_block(text)])
