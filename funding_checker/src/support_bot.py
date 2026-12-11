@@ -132,6 +132,20 @@ def top_multiplier_line(top: Optional[dict]) -> str:
     return f"🚀 Макс. множитель ×{top['mult']:g}: {', '.join(spans)}"
 
 
+def streak_multiplier(tiers: List[Tuple[float, float]]) -> Optional[dict]:
+    """Множитель за торговлю дни подряд: tiers — (с какого дня подряд, множитель). Берём только самый высокий:
+    {"mult": 1.3, "days": 5} — ×1.3 с 5-го дня подряд. None — если везде ×1."""
+    tiers = [(d, m) for d, m in tiers if d is not None and m is not None]
+    if not tiers or max(m for _, m in tiers) <= 1:
+        return None
+    top = max(m for _, m in tiers)
+    return {"mult": top, "days": int(min(d for d, m in tiers if m == top))}
+
+
+def streak_line(streak: Optional[dict]) -> str:
+    return f"🔥 За дни подряд: ×{streak['mult']:g} с {streak['days']}-го дня подряд" if streak else ""
+
+
 def _float(x) -> Optional[float]:
     try:
         return float(x)
@@ -253,6 +267,12 @@ class BybitTokenSplash(Watcher):
                 pass
         return top_multiplier(days)
 
+    @staticmethod
+    def streak(p: dict) -> Optional[dict]:
+        """activeDaysWeightConfig: {"1": "1", "3": "1.2", "5": "1.3"} — с N-го дня торговли подряд."""
+        cfg = (p.get("_weights") or {}).get("activeDaysWeightConfig") or {}
+        return streak_multiplier([(_float(d), _float(m)) for d, m in cfg.items()])
+
     async def _load_detail(self, code: str) -> dict:
         data = await get_json(self.DETAIL_URL, {"projectCode": code})
         if not isinstance(data, dict) or data.get("ret_code") != 0:
@@ -301,8 +321,9 @@ class BybitTokenSplash(Watcher):
             lines.append(f"🪙 Активы: {html.escape(', '.join(map(str, p['tokenList'])))}")
         start, end, result = self._dates(p)
         lines += date_lines(start, end, result, "Результаты")
-        if mult := top_multiplier_line(self.top_multiplier(p)):
-            lines.append(mult)
+        for extra in (top_multiplier_line(self.top_multiplier(p)), streak_line(self.streak(p))):
+            if extra:
+                lines.append(extra)
         apply_end = first_ts(p.get("applyEnd"))
         if apply_end and apply_end != end:
             lines.append(f"⏳ Регистрация до {fmt_dt(apply_end)}")
@@ -314,9 +335,9 @@ class BybitTokenSplash(Watcher):
     def promo(self, item: Item) -> dict:
         token = str(item.data.get("token") or "?")
         start, end, result = self._dates(item.data)
-        return {"title": f"Bybit Token Splash: {token}", "notion_name": f"TokenSplash Bybit {token}",
+        return {"title": f"Bybit Token Splash: {token}", "notion_name": f"TokenSplash Bybit {token}", "exchange": "Bybit",
                 "start": start, "end": end, "result": result, "result_date_only": False,
-                "top_mult": self.top_multiplier(item.data),
+                "top_mult": self.top_multiplier(item.data), "streak_mult": self.streak(item.data),
                 "url": f"https://www.bybit.com/en/trade/spot/token-splash/detail?code={item.key}"}
 
     def render_short(self, item: Item) -> str:
@@ -398,12 +419,17 @@ class OkxFlashEarn(Watcher):
                 days.append((day1 + timedelta(days=int(n) - 1), m))
         return top_multiplier(days)
 
+    @staticmethod
+    def streak(a: dict) -> Optional[dict]:
+        """cumulativeCoefficients: [{"minDays": 3, "maxDays": 4, "mult": "1.1"}, …] — за дни торговли подряд."""
+        return streak_multiplier([(_float(c.get("minDays")), _float(c.get("mult")))
+                                  for c in (a.get("_detail") or {}).get("cumulativeCoefficients") or []])
+
     async def render_new(self, item: Item) -> str:
         a = item.data
         dates = date_lines(*self._dates(a), "Результаты", result_date_only=True)
         if a["_kind"] == "trade":
-            if mult := top_multiplier_line(self.top_multiplier(a)):
-                dates.append(mult)
+            dates += [x for x in (top_multiplier_line(self.top_multiplier(a)), streak_line(self.streak(a))) if x]
             link = (a.get("_detail") or {}).get("shortLink") or self.PAGE
             section = self.SECTION.get(a.get("tradexSection"), a.get("tradexSection") or "")
             soon = " · ⏳ скоро старт" if a.get("status") == "UPCOMING" else ""
@@ -427,9 +453,10 @@ class OkxFlashEarn(Watcher):
         else:
             coins = list(dict.fromkeys(str(r.get("currencyName") or "?") for r in a.get("rewardDetails") or [])) or ["?"]
             title, url = f"OKX Flash Earn (стейкинг): {self._rewards(a)}", self.PAGE
-        return {"title": title, "notion_name": f"Flash Earn OKX {'/'.join(coins)}", "start": start, "end": end,
+        return {"title": title, "notion_name": f"Flash Earn OKX {'/'.join(coins)}", "exchange": "OKX", "start": start, "end": end,
                 "result": result, "result_date_only": True, "url": url,
-                "top_mult": self.top_multiplier(a) if a["_kind"] == "trade" else None}
+                "top_mult": self.top_multiplier(a) if a["_kind"] == "trade" else None,
+                "streak_mult": self.streak(a) if a["_kind"] == "trade" else None}
 
     def render_short(self, item: Item) -> str:
         a = item.data
@@ -533,6 +560,7 @@ class OkxXLaunch(Watcher):
         p, t = item.data, item.data.get("times") or {}
         name = str(p.get("name") or p.get("homeName") or "?").strip()
         return {"title": f"OKX X Launch: {name}", "notion_name": None,      # формат для Notion владелец даст позже
+                "exchange": None,                                           # один кошелёк — без выбора аккаунтов
                 "start": first_ts(t.get("joinStartTime")), "end": first_ts(t.get("joinEndTime")),
                 "result": first_ts(t.get("claimStartTime")), "result_date_only": False,
                 "url": f"{self.PAGE}/{p.get('navName') or ''}"}
@@ -588,6 +616,15 @@ class SupportStore:
     async def save_request(self, text: str):
         await asyncio.to_thread(lambda: _db()["requests"].insert_one({"text": text, "created_at": datetime.now(timezone.utc)}))
 
+    # аккаунты владельца по биржам (для «Участвую»): settings → {_id: "accounts", "Bybit": [...], "OKX": [...]}
+    async def get_accounts(self) -> Dict[str, List[str]]:
+        doc = await asyncio.to_thread(lambda: _db()["settings"].find_one({"_id": "accounts"})) or {}
+        return {ex: list(doc.get(ex) or []) for ex in ACCOUNT_EXCHANGES}
+
+    async def save_accounts(self, exchange: str, names: List[str]):
+        await asyncio.to_thread(lambda: _db()["settings"].update_one({"_id": "accounts"}, {"$set": {exchange: names}},
+                                                                      upsert=True))
+
     # промоакции: _id = «префикс:ключ», status seen | joined | archived
     async def upsert_promo(self, pid: str, fields: dict) -> dict:
         def _do():
@@ -621,6 +658,7 @@ def new_task(watcher: Watcher, task_id: Optional[str] = None, name: Optional[str
 # ---------------------------------------------------------------- «Участвую»
 
 PROMO_PREFIX = {"bybit_token_splash": "bts", "okx_flash_earn": "ofe", "okx_x_launch": "oxl"}
+ACCOUNT_EXCHANGES = ["Bybit", "OKX"]
 REMIND_BEFORE_FINISH_MIN = 60
 RESULT_DAY_REMIND_HOUR = 10          # итоги без точного времени (OKX Flash Earn) — напоминание в 10:00 по Киеву
 REMIND_LATE_LIMIT_MS = 12 * 3600_000  # бот лежал дольше — старое напоминание уже не шлём
@@ -648,8 +686,43 @@ class Promos:
             **info, "type": watcher.type, "key": item.key, "html": await watcher.render_new(item),
             "updated_at": self.clock()})
 
-    async def join(self, pid: str) -> Optional[dict]:
+    async def account_list(self, doc: dict) -> List[str]:
+        return (await self.store.get_accounts()).get(doc.get("exchange") or "", []) if doc.get("exchange") else []
+
+    async def set_draft(self, pid: str, change: Callable[[List[str], List[str]], List[str]]) -> Optional[dict]:
+        """Черновик выбора аккаунтов (галочки) — draft_accounts; change(черновик, весь список) → новый черновик."""
         doc = await self.store.get_promo(pid)
+        if not doc:
+            return None
+        names = await self.account_list(doc)
+        draft = [n for n in change(list(doc.get("draft_accounts") or []), names) if n in names]
+        draft = [n for n in names if n in draft]               # порядок — как в списке
+        await self.store.update_promo(pid, {"draft_accounts": draft})
+        doc["draft_accounts"] = draft
+        return doc
+
+    async def confirm_accounts(self, pid: str) -> Optional[dict]:
+        """«Готово»: аккаунты из черновика → участие и строки в Notion (если уже были — переписываем)."""
+        doc = await self.store.get_promo(pid)
+        if not doc:
+            return None
+        accounts = list(doc.get("draft_accounts") or [])
+        changed = accounts != list(doc.get("accounts") or [])
+        await self.store.update_promo(pid, {"accounts": accounts})
+        doc["accounts"] = accounts
+        if changed and doc.get("notion_blocks") and self.plans:
+            left = await self.plans.remove(doc["notion_blocks"])
+            if left:
+                err = "не удалось удалить старые строки из Notion — удалите вручную"
+                await self.store.update_promo(pid, {"notion_blocks": left, "notion_error": err})
+                doc.update(notion_blocks=left, notion_error=err)
+                return doc
+            await self.store.update_promo(pid, {"notion_blocks": []})
+            doc["notion_blocks"] = []
+        return await self.join(pid, doc)
+
+    async def join(self, pid: str, doc: Optional[dict] = None) -> Optional[dict]:
+        doc = doc or await self.store.get_promo(pid)
         if not doc:
             return None
         if doc.get("status") != "joined":
@@ -677,7 +750,7 @@ class Promos:
         if not doc:
             return None
         left = await self.plans.remove(doc.get("notion_blocks") or []) if self.plans else list(doc.get("notion_blocks") or [])
-        fields = {"status": "seen", "notion_blocks": left,
+        fields = {"status": "seen", "notion_blocks": left, "accounts": [], "draft_accounts": [],
                   "notion_error": "не удалось удалить строки из Notion — удалите вручную" if left else None}
         await self.store.update_promo(pid, fields)
         doc.update(fields)
@@ -697,12 +770,16 @@ class Promos:
             line += " · формат Notion для этой акции ещё не задан"
         elif not self.plans:
             line += " · Notion не подключён (нет NOTION_TOKEN)"
+        if doc.get("accounts"):
+            line += f"\n👥 Аккаунты ({len(doc['accounts'])}): {html.escape(', '.join(doc['accounts']))}"
         return line
 
     def buttons(self, doc: dict, cb: Callable[[str], str]) -> List[Tuple[str, str]]:
         if doc.get("status") != "joined":
             return [("✅ Участвую", cb("j"))]
         out = [("❌ Не участвую", cb("u"))]
+        if doc.get("exchange"):
+            out.append(("👥 Аккаунты", cb("e")))
         if doc.get("notion_error") and self.plans and doc.get("notion_name") and not doc.get("notion_blocks"):
             out.append(("🔁 Повторить Notion", cb("n")))
         return out
@@ -817,7 +894,7 @@ class SupportEngine:
                     continue
                 doc = await self.promos.remember(watcher, item)
                 pid = doc["_id"]
-                if await self.send(doc["html"], False, kb([self.promos.buttons(doc, lambda op: f"p{op}|{pid}")])):
+                if await self.send(doc["html"], False, kb([self.promos.buttons(doc, lambda op: f"x|{op}|p|{pid}")])):
                     seen.append(item.key)
                     seen_set.add(item.key)
                 else:
@@ -830,11 +907,12 @@ class SupportEngine:
 # ---------------------------------------------------------------- бот
 
 CMD_ALIASES = {"tasks": "tasks", "задачи": "tasks", "list": "tasks", "add": "add", "добавить": "add",
-               "my": "my", "мои": "my", "active": "active", "акции": "active",
+               "my": "my", "мои": "my", "active": "active", "акции": "active", "accounts": "accounts", "аккаунты": "accounts",
                "help": "help", "start": "help", "помощь": "help"}
 BOT_COMMANDS = [
     {"command": "my", "description": "Акции, в которых участвую"},
     {"command": "active", "description": "Идущие сейчас акции — отметить участие"},
+    {"command": "accounts", "description": "Списки аккаунтов Bybit и OKX"},
     {"command": "tasks", "description": "Активные наблюдения"},
     {"command": "add", "description": "Добавить наблюдение из каталога"},
     {"command": "help", "description": "Справка"},
@@ -842,7 +920,10 @@ BOT_COMMANDS = [
 USAGE = ("<b>Акции</b>\n"
          "Под каждой новой акцией — кнопка ✅ Участвую: акция попадает в /my, даты финиша и итогов — в Notion "
          "(страница Plans), бот напомнит за час до финиша и в день итогов. ❌ Не участвую — убирает из списка и из Notion.\n"
+         "После «Участвую» — галочками аккаунты, которые участвуют (Bybit / OKX), и «Готово»: в Notion у каждой строки "
+         "будет «+ аккаунты …». Состав можно поменять кнопкой 👥 Аккаунты.\n"
          "/my — где участвую сейчас (+ архив)\n"
+         "/accounts — списки аккаунтов: добавить, удалить\n"
          "/active — все идущие сейчас акции, в т.ч. присланные раньше, с кнопкой участия\n\n"
          "<b>Наблюдения</b>\n"
          "/tasks — список: 🔁 постоянные и ⏳ до даты; по нажатию — пауза, проверить сейчас, удалить\n"
@@ -857,6 +938,7 @@ class SupportBot:
         self.store = store
         self.engine = engine
         self.admins = {str(a) for a in admins}
+        self.awaiting_accounts: Optional[Tuple[str, float]] = None    # (биржа, когда спросили) — ждём имя аккаунта
 
     async def screen_tasks(self):
         tasks = sorted(await self.store.load_tasks(), key=lambda t: (bool(t.get("expires_at")), t.get("name", "")))
@@ -922,7 +1004,10 @@ class SupportBot:
         parts = [f"🏁 {fmt_dt(end)}"] if end else []
         if result:
             parts.append(f"🏆 {fmt_d(result) if doc.get('result_date_only') else fmt_dt(result)}")
-        return f"• <b>{html.escape(doc.get('title') or '')}</b>" + (f"\n   {' · '.join(parts)}" if parts else "")
+        line = f"• <b>{html.escape(doc.get('title') or '')}</b>" + (f"\n   {' · '.join(parts)}" if parts else "")
+        if doc.get("status") == "joined" and doc.get("accounts"):
+            line += f"\n   👥 {html.escape(', '.join(doc['accounts']))}"
+        return line
 
     async def screen_my(self):
         joined = sorted(await self.store.list_promos("joined"), key=lambda d: int(d.get("end") or 0))
@@ -931,7 +1016,7 @@ class SupportBot:
             return ("Сейчас ни в чём не участвую. Нажмите ✅ Участвую под акцией или откройте /active.",
                     kb([archive + [("📋 Текущие акции", "V")]]))
         lines = ["✅ <b>Участвую сейчас</b>"] + [self._promo_line(d) for d in joined]
-        buttons = [(d.get("title") or d["_id"], f"pc|m|{d['_id']}") for d in joined]
+        buttons = [(d.get("title") or d["_id"], f"x|v|m|{d['_id']}") for d in joined]
         return "\n".join(lines), kb(rows(buttons, 1) + [archive])
 
     async def screen_archive(self):
@@ -939,7 +1024,7 @@ class SupportBot:
         if not docs:
             return "Архив пуст", kb([[("← Мои акции", "M")]])
         lines = ["📦 <b>Архив</b> (последние 10)"] + [self._promo_line(d) for d in docs]
-        buttons = [(d.get("title") or d["_id"], f"pc|a|{d['_id']}") for d in docs]
+        buttons = [(d.get("title") or d["_id"], f"x|v|a|{d['_id']}") for d in docs]
         return "\n".join(lines), kb(rows(buttons, 1) + [[("← Мои акции", "M")]])
 
     async def screen_active(self):
@@ -960,29 +1045,104 @@ class SupportBot:
         docs.sort(key=lambda d: int(d.get("end") or 0))
         lines = ["📋 <b>Идущие акции</b> — ✅ отмечены те, где участвую"]
         lines += [("✅ " if d.get("status") == "joined" else "") + self._promo_line(d) for d in docs[:30]]
-        buttons = [(("✅ " if d.get("status") == "joined" else "") + (d.get("title") or d["_id"]), f"pc|v|{d['_id']}")
+        buttons = [(("✅ " if d.get("status") == "joined" else "") + (d.get("title") or d["_id"]), f"x|v|v|{d['_id']}")
                    for d in docs[:30]]
         return "\n".join(lines + errors), kb(rows(buttons, 1) + [[("✅ Мои акции", "M")]])
 
     BACK = {"m": ("← Мои акции", "M"), "v": ("← Текущие акции", "V"), "a": ("← Архив", "AR")}
 
-    async def screen_promo(self, origin: str, pid: str):
-        doc = await self.store.get_promo(pid)
-        back = self.BACK.get(origin, self.BACK["m"])
-        if not doc:
-            return "Акция не найдена", kb([[back]])
-        return self.engine.promos.view(doc), kb([self.engine.promos.buttons(doc, lambda op: f"c{op}|{origin}|{pid}"), [back]])
-
-    async def promo_action(self, op: str, pid: str) -> Optional[dict]:
+    async def screen_promo(self, op: str, origin: str, pid: str, extra: str = ""):
+        """Акция: в сообщении о ней (origin «p») или карточкой из /my, /active, архива (m / v / a).
+        op: v показать, j участвую, u не участвую, n повторить Notion, e изменить аккаунты,
+        t переключить аккаунт №extra, A выбрать все, N снять все, d готово, c отмена выбора."""
         promos = self.engine.promos
-        if op == "j":
-            return await promos.join(pid)
-        if op == "u":
-            return await promos.leave(pid)
+        back = [[self.BACK[origin]]] if origin in self.BACK else []
+        cb = lambda o, x="": f"x|{o}|{origin}|{pid}" + (f"|{x}" if x else "")
         doc = await self.store.get_promo(pid)
-        if doc and op == "n" and not doc.get("notion_blocks"):
+        if not doc:
+            return "Акция не найдена — откройте /active", kb(back) if back else None
+        picking = False
+        if op == "j":
+            if await promos.account_list(doc):
+                doc, picking = await promos.set_draft(pid, lambda d, names: []), True       # выбор с нуля
+            else:
+                doc = await promos.join(pid)
+        elif op == "e":
+            doc, picking = await promos.set_draft(pid, lambda d, names: list(doc.get("accounts") or [])), True
+        elif op in ("t", "A", "N"):
+            def change(draft, names):
+                if op == "A":
+                    return list(names)
+                if op == "N":
+                    return []
+                try:
+                    name = names[int(extra)]
+                except (ValueError, IndexError):
+                    return draft
+                return [n for n in draft if n != name] if name in draft else draft + [name]
+            doc, picking = await promos.set_draft(pid, change), True
+        elif op == "d":
+            doc = await promos.confirm_accounts(pid)
+        elif op == "u":
+            doc = await promos.leave(pid)
+        elif op == "n" and not doc.get("notion_blocks"):
             await promos.write_notion(doc)
-        return doc
+        if picking:
+            names = await promos.account_list(doc)
+            draft = set(doc.get("draft_accounts") or [])
+            toggles = [(("✅ " if n in draft else "▫️ ") + n, cb("t", str(i))) for i, n in enumerate(names)]
+            text = (promos.view(doc) + f"\n\n👥 <b>Аккаунты {html.escape(doc.get('exchange') or '')}</b> — "
+                    f"отметьте, кто участвует (выбрано {len(draft)} из {len(names)}), и нажмите «Готово»")
+            return text, kb(rows(toggles, 2) + [[("☑️ Выбрать все", cb("A")), ("▫️ Снять все", cb("N"))],
+                                                [("✅ Готово", cb("d")), ("✖️ Отмена", cb("c"))]])
+        return promos.view(doc), kb([promos.buttons(doc, cb)] + back)
+
+    # --- аккаунты
+
+    async def screen_accounts(self, exchange: str = ""):
+        accounts = await self.store.get_accounts()
+        if exchange not in accounts:
+            lines = ["👥 <b>Аккаунты</b> — их отмечаю галочками после «✅ Участвую»"]
+            lines += [f"• {ex}: {len(accounts[ex])}" for ex in ACCOUNT_EXCHANGES]
+            return "\n".join(lines), kb([[(f"{ex} ({len(accounts[ex])})", f"ac|E|{ex}") for ex in ACCOUNT_EXCHANGES]])
+        names = accounts[exchange]
+        text = (f"👥 <b>Аккаунты {exchange}</b> ({len(names)})\n" + ("\n".join(f"• {html.escape(n)}" for n in names) or "пусто")
+                + "\n\n<i>Нажмите на аккаунт, чтобы удалить его.</i>")
+        buttons = [(f"🗑 {n}", f"ac|r|{exchange}|{i}") for i, n in enumerate(names)]
+        return text, kb(rows(buttons, 2) + [[("➕ Добавить", f"ac|+|{exchange}"), ("← Биржи", "ac|L")]])
+
+    async def handle_accounts_callback(self, arg: str):
+        op, _, rest = arg.partition("|")
+        exchange, _, idx = rest.partition("|")
+        if op == "L" or exchange not in ACCOUNT_EXCHANGES:
+            return await self.screen_accounts()
+        if op == "E":
+            return await self.screen_accounts(exchange)
+        if op == "+":
+            self.awaiting_accounts = (exchange, now_ts())
+            return (f"✍️ Пришлите имя нового аккаунта {exchange} (можно несколько — каждое с новой строки).",
+                    kb([[("✖️ Отмена", f"ac|E|{exchange}")]]))
+        names = (await self.store.get_accounts())[exchange]
+        try:
+            name = names[int(idx)]
+        except (ValueError, IndexError):
+            return await self.screen_accounts(exchange)
+        if op == "r":
+            return (f"🗑 Удалить аккаунт <b>{html.escape(name)}</b> из списка {exchange}?",
+                    kb([[("🗑 Да, удалить", f"ac|R|{exchange}|{idx}"), ("← Назад", f"ac|E|{exchange}")]]))
+        if op == "R":
+            await self.store.save_accounts(exchange, [n for n in names if n != name])
+        return await self.screen_accounts(exchange)
+
+    async def add_accounts(self, text: str):
+        exchange, _ = self.awaiting_accounts
+        self.awaiting_accounts = None
+        names = (await self.store.get_accounts())[exchange]
+        new = [n for n in (" ".join(line.split()) for line in text.splitlines()) if n and n not in names]
+        await self.store.save_accounts(exchange, names + new)
+        head = f"➕ Добавлено: {html.escape(', '.join(new))}\n\n" if new else "Ничего нового не добавлено\n\n"
+        text, markup = await self.screen_accounts(exchange)
+        return head + text, markup
 
     async def handle_callback(self, data: str):
         kind, _, arg = data.partition("|")
@@ -992,16 +1152,18 @@ class SupportBot:
             return await self.screen_active()
         if kind == "AR":
             return await self.screen_archive()
-        if kind in ("pj", "pu", "pn"):                 # кнопки под сообщением об акции
-            doc = await self.promo_action(kind[1], arg)
-            if not doc:
-                return "Акция не найдена — откройте /active", None
-            return self.engine.promos.view(doc), kb([self.engine.promos.buttons(doc, lambda op: f"p{op}|{arg}")])
-        if kind in ("pc", "cj", "cu", "cn"):           # карточка из /my, /active, архива
+        if kind == "ac":
+            return await self.handle_accounts_callback(arg)
+        if kind == "x":                                # акция: x|операция|откуда|id[|номер]
+            op, _, rest = arg.partition("|")
+            origin, _, rest = rest.partition("|")
+            pid, _, extra = rest.partition("|")
+            return await self.screen_promo(op, origin, pid, extra)
+        if kind in ("pj", "pu", "pn"):                 # кнопки сообщений, отправленных до появления x|
+            return await self.screen_promo(kind[1], "p", arg)
+        if kind in ("pc", "cj", "cu", "cn"):
             origin, _, pid = arg.partition("|")
-            if kind != "pc" and not await self.promo_action(kind[1], pid):
-                return "Акция не найдена", kb([[self.BACK.get(origin, self.BACK["m"])]])
-            return await self.screen_promo(origin, pid)
+            return await self.screen_promo("v" if kind == "pc" else kind[1], origin, pid)
         if kind == "L":
             return await self.screen_tasks()
         if kind == "A":
@@ -1035,6 +1197,14 @@ class SupportBot:
     async def handle_text(self, text: str):
         word = text.strip().split()[0].lstrip("/").split("@")[0].lower() if text.strip().startswith("/") else ""
         cmd = CMD_ALIASES.get(word)
+        if self.awaiting_accounts and not word:
+            if now_ts() - self.awaiting_accounts[1] < 600:
+                return await self.add_accounts(text)
+            self.awaiting_accounts = None
+        if cmd:
+            self.awaiting_accounts = None
+        if cmd == "accounts":
+            return await self.screen_accounts()
         if cmd == "my":
             return await self.screen_my()
         if cmd == "active":
@@ -1047,7 +1217,7 @@ class SupportBot:
             return USAGE, None
         await self.store.save_request(text.strip())
         return ("📝 Запрос сохранил. Свободные запросы («следи за …») заработают, когда подключим ИИ — "
-                "тогда разберу его и предложу задачу.\nСейчас доступно: /my, /active, /tasks, /add"), None
+                "тогда разберу его и предложу задачу.\nСейчас доступно: /my, /active, /accounts, /tasks, /add"), None
 
     async def process_update(self, update: dict, started_at: float):
         cb = update.get("callback_query")

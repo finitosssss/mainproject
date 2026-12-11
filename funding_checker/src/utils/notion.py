@@ -101,6 +101,8 @@ def plan_entries(promo: dict) -> List[Tuple[str, str]]:
     name = promo.get("notion_name")
     if not name:
         return []
+    if promo.get("accounts"):
+        name += " + аккаунты " + ", ".join(promo["accounts"])
     start, end, result = (int(promo.get(k) or 0) for k in ("start", "end", "result"))
     out = []
     top = promo.get("top_mult")
@@ -109,7 +111,10 @@ def plan_entries(promo: dict) -> List[Tuple[str, str]]:
         spans = ", ".join(day(a) + (f"-{day(b)}" if b != a else "") for a, b in top["spans"])
         out.append(("tasks_top", f"{spans} максимальный множитель x{float(top['mult']):g} {name}"))
     if start and end:
-        out.append(("everyday", f"{fmt_day(start)}-{fmt_day(end)} {name}"))
+        streak = promo.get("streak_mult")
+        tail = (f" + торговать каждый день подряд (множитель x{float(streak['mult']):g} с {streak['days']}-го дня)"
+                if streak else "")
+        out.append(("everyday", f"{fmt_day(start)}-{fmt_day(end)} {name}{tail}"))
     if end:
         out.append(("tasks", f"{fmt_day_time(end)} финиш {name} + хедж если еще не сделал"))
     if result:
