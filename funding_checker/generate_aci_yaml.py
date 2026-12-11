@@ -25,10 +25,11 @@ def generate_yaml(template_path, env_path, output_path, acr_password):
         "SUPPORT_BOT_TOKEN", "SUPPORT_BOT_CHAT_IDS", "ANTHROPIC_API_KEY",
         "LAUNCHX_BOT_TOKEN", "LAUNCHX_CHAT_IDS", "XLAYER_RPC_URL",
         "OKX_DEX_API_KEY", "OKX_DEX_SECRET_KEY", "OKX_DEX_PASSPHRASE", "OKX_DEX_PROJECT_ID",
-        "LAUNCHX_WALLET_PRIVATE_KEY"
+        "LAUNCHX_WALLET_PRIVATE_KEY",
+        "NOTION_TOKEN", "NOTION_PLANS_PAGE_ID"
     ]
     # Ключ кошелька и секреты OKX — secureValue: не показываются в свойствах контейнера в портале Azure
-    secure_vars = {"LAUNCHX_WALLET_PRIVATE_KEY", "OKX_DEX_SECRET_KEY", "OKX_DEX_PASSPHRASE"}
+    secure_vars = {"LAUNCHX_WALLET_PRIVATE_KEY", "OKX_DEX_SECRET_KEY", "OKX_DEX_PASSPHRASE", "NOTION_TOKEN"}
     
     final_env = []
     # Add defaults

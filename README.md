@@ -30,7 +30,7 @@
 | `volume_tracker.py` + `volume_bot.py` | Аномальные минутные объёмы; по выбору для каждой пары — серии зелёных свечей и затишье. Пары и проверки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
 | `telegram_tracker.py` + `tracker_bot.py` | User-аккаунты Telegram (Telethon) слушают сообщения от заданных отправителей и пересылают алерт ботом. Аккаунты и отправители — командами бота | ✅ работает |
 | `earn_tracker.py` | Сводки утром и вечером: топ разниц ставок Simple Earn между Binance, Bybit и OKX. Позиции Earn + шорт-хедж (`/add`, биржи кнопками): алерты по чистой доходности и фандингу | ✅ работает |
-| `support_bot.py` | Бот-помощник: наблюдения по запросу (новые Bybit Token Splash, новые OKX Flash Earn, новые OKX X Launch), постоянные и «до даты», список задач `/tasks` | ✅ работает |
+| `support_bot.py` | Бот-помощник: наблюдения по запросу (новые Bybit Token Splash, новые OKX Flash Earn, новые OKX X Launch), постоянные и «до даты», список задач `/tasks`; кнопка «Участвую» → `/my`, даты в Notion, напоминания | ✅ работает |
 | `launchx_okx_trader.py` + `launchx_okx_bot.py` | Набор объёма в кампаниях OKX Boost · X Launch (X Layer): круги «купить → продать» через OKX DEX до цели, со стопами по потерям и времени. Кампании и параметры — кнопками в боте, реальные обмены только с подтверждением | ✅ готов, ждёт ключей |
 | `funding_monitor.py` | Фандинг пробил порог (ниже минусового или выше плюсового) перед расчётом. Токены и настройки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
 
@@ -85,6 +85,7 @@ VOLUME_TRACKER_ADMIN_IDS=123...       # кто может управлять vol
 TELEGRAM_TRACKER_BOT_TOKEN=...        TELEGRAM_TRACKER_CHAT_IDS=123...,456...
 EARN_TRACKER_BOT_TOKEN=...            EARN_TRACKER_CHAT_IDS=123...
 SUPPORT_BOT_TOKEN=...                 SUPPORT_BOT_CHAT_IDS=123...
+NOTION_TOKEN=...                      NOTION_PLANS_PAGE_ID=...   # support_bot «Участвую» → страница Plans
 ANTHROPIC_API_KEY=...                 # (позже) разбор свободных запросов support_bot через Claude
 LAUNCHX_BOT_TOKEN=...                 LAUNCHX_CHAT_IDS=123...
 OKX_DEX_API_KEY=...  OKX_DEX_SECRET_KEY=...  OKX_DEX_PASSPHRASE=...  OKX_DEX_PROJECT_ID=...   # web3.okx.com → Developer Portal
@@ -254,9 +255,24 @@ USDC-перпы Bybit/Bitget — `BTCPERP`, остальные — `BTCUSDT`. О
 Свой бот `SUPPORT_BOT_TOKEN`, уведомления и управление — только владельцу (`SUPPORT_BOT_CHAT_IDS`).
 
 ```
+/my      — акции, в которых участвую (даты финиша и итогов) + 📦 архив
+/active  — все идущие сейчас акции (и присланные раньше) с кнопкой ✅ Участвую
 /tasks   — наблюдения: 🔁 постоянные и ⏳ до даты; по нажатию — ⏸ пауза, 📊 сейчас, 🗑 удалить
 /add     — добавить наблюдение из каталога
 ```
+
+**✅ Участвую.** Кнопка под каждой новой акцией (и в карточках `/active`). Нажатие:
+- акция попадает в список `/my`;
+- даты пишутся на страницу Notion **Plans** жёлтыми задачами, в формате владельца, на место по дате:
+  `Everyday` — `09.12.26-16.12.26 Flash Earn OKX STRN`; `Tasks` — `16.12.26 14 30 финиш … + хедж если еще не сделал`
+  и `17.12.26 результаты … + продать все` (у Token Splash итоги со временем: `16.12.26 12 00 результаты TokenSplash Bybit NXPC …`).
+  Для X Launch формат ещё не задан — только список и напоминания. Ошибка записи откатывается, под акцией — «🔁 Повторить Notion»;
+- напоминания в бот: за час до финиша и в момент итогов (OKX Flash Earn — в 10:00 в день итогов);
+- после итогов акция сама уходит в архив.
+
+«❌ Не участвую» убирает акцию из списка и удаляет созданные строки в Notion. Не нажали — ничего не происходит.
+Notion: внутренняя интеграция (`NOTION_TOKEN`, notion.so/my-integrations), подключённая к странице Plans
+(••• → Connections), id страницы — `NOTION_PLANS_PAGE_ID`. Без ключа «Участвую» работает без записи в Notion.
 
 Каталог (проверки делает код, источники — публичные внутренние API страниц бирж, без ключей):
 - **Bybit · новые Token Splash** — `api2.bybit.com/.../deposit-activity/v2/project/ongoing/projectList`, новая кампания = новый `code`;
@@ -279,7 +295,8 @@ USDC-перпы Bybit/Bitget — `BTCPERP`, остальные — `BTCUSDT`. О
 Свободный текст («следи за …») пока сохраняется в коллекцию `requests`; разбирать его будет Claude, когда в `.env` появится
 `ANTHROPIC_API_KEY` (оплата — баланс API на console.anthropic.com, отдельно от подписки Claude).
 
-**MongoDB** (база `support_bot`): `tasks` (задачи и что уже видели), `requests`, `settings`.
+**MongoDB** (база `support_bot`): `tasks` (задачи и что уже видели), `promos` (акции: `_id` = `bts:`/`ofe:`/`oxl:` + ключ;
+`status` seen / joined / archived, даты, `notion_blocks` — id строк в Notion, флаги напоминаний), `requests`, `settings`.
 Стандартные наблюдения создаются по одному разу (флаги `seeded_<тип>` в `settings.flags`): удалённое владельцем не возвращается, новый тип появляется сам.
 
 ### 🚀 LaunchX OKX (кампании OKX Boost · X Launch)
@@ -377,6 +394,7 @@ mainproject/
     │       ├── telegram.py      # TelegramManager, escape_markdown
     │       ├── tg_bot.py        # Bot API для ботов с командами и кнопками
     │       ├── funding.py       # фандинг перпов: ставка, расчёт, интервал → годовые
+    │       ├── notion.py        # Notion API + запись акций на страницу Plans
     │       └── logger.py
     ├── requirements.txt
     ├── Dockerfile           # python:3.12-slim

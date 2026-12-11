@@ -2,7 +2,8 @@
 
 Типы наблюдений — библиотека WATCHERS (проверки делает код, без ИИ):
   bybit_token_splash — новые кампании Bybit Token Splash;
-  okx_flash_earn     — новые кампании OKX Flash Earn (торговые, в т.ч. фьючерсные, и стейкинг-проекты).
+  okx_flash_earn     — новые кампании OKX Flash Earn (торговые, в т.ч. фьючерсные, и стейкинг-проекты);
+  okx_x_launch       — новые кампании OKX Boost X Launch.
 Источники — публичные внутренние API страниц бирж (без ключей); если источник перестал отвечать,
 бот один раз предупреждает и сообщает, когда он снова заработал.
 
@@ -10,9 +11,14 @@
 присылает «задача завершена» и удаляет её полностью), интервал проверки, пауза, состояние (что уже видели).
 Первый проход — отправная точка: бот один раз тихо присылает, что активно сейчас, дальше — только новое.
 
-Команды (только владелец — SUPPORT_BOT_CHAT_IDS): /tasks, /add, /help. Свободный текст пока сохраняется
-в коллекцию requests — позже его будет разбирать Claude (нужен ANTHROPIC_API_KEY).
-MongoDB: база support_bot — tasks (задачи), requests (запросы свободным текстом), settings.
+Под каждой новой акцией — кнопка «✅ Участвую»: акция попадает в список /my, её даты (период, финиш, итоги)
+записываются на страницу Notion Plans в формате владельца (utils/notion.py), бот напоминает за час до финиша
+и в день итогов, после итогов уносит акцию в архив. «❌ Не участвую» — убирает из списка и стирает строки в Notion.
+Не нажал — ничего не происходит. /active — все идущие акции (и присланные раньше) с той же кнопкой.
+
+Команды (только владелец — SUPPORT_BOT_CHAT_IDS): /my, /active, /tasks, /add, /help. Свободный текст пока
+сохраняется в коллекцию requests — позже его будет разбирать Claude (нужен ANTHROPIC_API_KEY).
+MongoDB: база support_bot — tasks (задачи), promos (акции и участие), requests (свободный текст), settings.
 """
 import os
 import re
@@ -30,6 +36,7 @@ from pymongo import MongoClient
 
 from utils.http import SessionManager
 from utils.logger import setup_logger
+from utils.notion import NotionApi, NotionPlans
 from utils.telegram import _mask
 from utils.tg_bot import BotApi, kb, rows
 
@@ -40,6 +47,8 @@ BOT_TOKEN = os.getenv("SUPPORT_BOT_TOKEN", "")
 CHAT_IDS = [c.strip() for c in os.getenv("SUPPORT_BOT_CHAT_IDS", "").split(",") if c.strip()]
 MONGO_URI = os.getenv("MONGO_URI")
 DB_NAME = "support_bot"
+NOTION_TOKEN = os.getenv("NOTION_TOKEN", "")                  # внутренняя интеграция владельца
+NOTION_PLANS_PAGE_ID = os.getenv("NOTION_PLANS_PAGE_ID", "")  # страница Plans (интеграция подключена к ней)
 
 LOOP_SEC = 20
 ERROR_ALERT_STREAK = 3          # подряд неудачных проверок — тихое «источник не отвечает»
@@ -177,6 +186,11 @@ class Watcher:
     def render_short(self, item: Item) -> str:
         raise NotImplementedError
 
+    def promo(self, item: Item) -> dict:
+        """Ключевые даты для «Участвую»: title, notion_name (None — формат Notion не задан), start/end/result (мс),
+        result_date_only, url."""
+        raise NotImplementedError
+
 
 class BybitTokenSplash(Watcher):
     type = "bybit_token_splash"
@@ -241,6 +255,13 @@ class BybitTokenSplash(Watcher):
             lines.append(f"👥 Участников: {fmt_num(p['participants'])}")
         lines.append(f"🔗 https://www.bybit.com/en/trade/spot/token-splash/detail?code={html.escape(item.key)}")
         return "\n".join(lines)
+
+    def promo(self, item: Item) -> dict:
+        token = str(item.data.get("token") or "?")
+        start, end, result = self._dates(item.data)
+        return {"title": f"Bybit Token Splash: {token}", "notion_name": f"TokenSplash Bybit {token}",
+                "start": start, "end": end, "result": result, "result_date_only": False,
+                "url": f"https://www.bybit.com/en/trade/spot/token-splash/detail?code={item.key}"}
 
     def render_short(self, item: Item) -> str:
         p = item.data
@@ -322,6 +343,19 @@ class OkxFlashEarn(Watcher):
         soon = " · ⏳ скоро старт" if a.get("_bucket") == "upcomingProjects" else ""
         return "\n".join([f"🆕 <b>OKX Flash Earn (стейкинг): {html.escape(self._rewards(a))}</b>{soon}",
                           *dates, f"🔗 {self.PAGE}"])
+
+    def promo(self, item: Item) -> dict:
+        a = item.data
+        start, end, result = self._dates(a)
+        if a["_kind"] == "trade":
+            coins = list(dict.fromkeys(str(p.get("instName") or "?").split("-")[0] for p in a.get("relatedPairs") or []))
+            coins = coins or [str(a.get("prizePoolCurrency") or "?")]
+            title, url = f"OKX Flash Earn: {self._pairs(a)}", (a.get("_detail") or {}).get("shortLink") or self.PAGE
+        else:
+            coins = list(dict.fromkeys(str(r.get("currencyName") or "?") for r in a.get("rewardDetails") or [])) or ["?"]
+            title, url = f"OKX Flash Earn (стейкинг): {self._rewards(a)}", self.PAGE
+        return {"title": title, "notion_name": f"Flash Earn OKX {'/'.join(coins)}", "start": start, "end": end,
+                "result": result, "result_date_only": True, "url": url}
 
     def render_short(self, item: Item) -> str:
         a = item.data
@@ -421,6 +455,14 @@ class OkxXLaunch(Watcher):
         lines.append(f"🔗 {self.PAGE}/{html.escape(str(p.get('navName') or ''))}")
         return "\n".join(lines)
 
+    def promo(self, item: Item) -> dict:
+        p, t = item.data, item.data.get("times") or {}
+        name = str(p.get("name") or p.get("homeName") or "?").strip()
+        return {"title": f"OKX X Launch: {name}", "notion_name": None,      # формат для Notion владелец даст позже
+                "start": first_ts(t.get("joinStartTime")), "end": first_ts(t.get("joinEndTime")),
+                "result": first_ts(t.get("claimStartTime")), "result_date_only": False,
+                "url": f"{self.PAGE}/{p.get('navName') or ''}"}
+
     def render_short(self, item: Item) -> str:
         p, t = item.data, item.data.get("times") or {}
         name = html.escape(str(p.get("homeName") or p.get("name") or "?").strip())
@@ -472,6 +514,27 @@ class SupportStore:
     async def save_request(self, text: str):
         await asyncio.to_thread(lambda: _db()["requests"].insert_one({"text": text, "created_at": datetime.now(timezone.utc)}))
 
+    # промоакции: _id = «префикс:ключ», status seen | joined | archived
+    async def upsert_promo(self, pid: str, fields: dict) -> dict:
+        def _do():
+            col = _db()["promos"]
+            col.update_one({"_id": pid}, {"$set": fields, "$setOnInsert": {"status": "seen", "created_at": now_ts()}},
+                           upsert=True)
+            return col.find_one({"_id": pid})
+        return await asyncio.to_thread(_do)
+
+    async def get_promo(self, pid: str) -> Optional[dict]:
+        return await asyncio.to_thread(lambda: _db()["promos"].find_one({"_id": pid}))
+
+    async def update_promo(self, pid: str, fields: dict):
+        await asyncio.to_thread(lambda: _db()["promos"].update_one({"_id": pid}, {"$set": fields}))
+
+    async def list_promos(self, status: str, limit: int = 0) -> List[dict]:
+        docs = await asyncio.to_thread(lambda: list(_db()["promos"].find({"status": status})))
+        if status == "archived":       # сортируем здесь: Cosmos DB не сортирует по полям без индекса
+            docs.sort(key=lambda d: float(d.get("archived_at") or 0), reverse=True)
+        return docs[:limit] if limit else docs
+
 
 def new_task(watcher: Watcher, task_id: Optional[str] = None, name: Optional[str] = None,
              params: Optional[dict] = None, expires_at: Optional[float] = None) -> dict:
@@ -481,15 +544,135 @@ def new_task(watcher: Watcher, task_id: Optional[str] = None, name: Optional[str
             "state": {"initialized": False, "seen": []}, "last_check": 0, "last_error": None, "error_streak": 0}
 
 
+# ---------------------------------------------------------------- «Участвую»
+
+PROMO_PREFIX = {"bybit_token_splash": "bts", "okx_flash_earn": "ofe", "okx_x_launch": "oxl"}
+REMIND_BEFORE_FINISH_MIN = 60
+RESULT_DAY_REMIND_HOUR = 10          # итоги без точного времени (OKX Flash Earn) — напоминание в 10:00 по Киеву
+REMIND_LATE_LIMIT_MS = 12 * 3600_000  # бот лежал дольше — старое напоминание уже не шлём
+
+
+def promo_id(watcher: Watcher, item: Item) -> str:
+    return f"{PROMO_PREFIX.get(watcher.type, watcher.type)}:{item.key}"
+
+
+def day_at(ms: int, hour: int) -> int:
+    d = datetime.fromtimestamp(ms / 1000, KYIV).replace(hour=hour, minute=0, second=0, microsecond=0)
+    return int(d.timestamp() * 1000)
+
+
+class Promos:
+    """Акции, в которых владелец участвует: список, запись дат в Notion, напоминания, архив после итогов."""
+
+    def __init__(self, store, plans=None, send: Optional[Callable[..., Awaitable[bool]]] = None,
+                 clock: Callable[[], float] = now_ts):
+        self.store, self.plans, self.send, self.clock = store, plans, send, clock
+
+    async def remember(self, watcher: Watcher, item: Item) -> dict:
+        info = watcher.promo(item)
+        return await self.store.upsert_promo(promo_id(watcher, item), {
+            **info, "type": watcher.type, "key": item.key, "html": await watcher.render_new(item),
+            "updated_at": self.clock()})
+
+    async def join(self, pid: str) -> Optional[dict]:
+        doc = await self.store.get_promo(pid)
+        if not doc:
+            return None
+        if doc.get("status") != "joined":
+            fields = {"status": "joined", "joined_at": self.clock(), "reminded_finish": False,
+                      "reminded_result": False, "archived_at": None}
+            await self.store.update_promo(pid, fields)
+            doc.update(fields)
+        if not doc.get("notion_blocks"):
+            await self.write_notion(doc)
+        return doc
+
+    async def write_notion(self, doc: dict):
+        if not doc.get("notion_name") or not self.plans:
+            return
+        try:
+            blocks, err = await self.plans.add_promo(doc), None
+        except Exception as e:
+            logger.warning(f"Support bot: Notion не записан ({doc['_id']}): {e}")
+            blocks, err = [], str(e)[:200]
+        doc.update(notion_blocks=blocks, notion_error=err)
+        await self.store.update_promo(doc["_id"], {"notion_blocks": blocks, "notion_error": err})
+
+    async def leave(self, pid: str) -> Optional[dict]:
+        doc = await self.store.get_promo(pid)
+        if not doc:
+            return None
+        left = await self.plans.remove(doc.get("notion_blocks") or []) if self.plans else list(doc.get("notion_blocks") or [])
+        fields = {"status": "seen", "notion_blocks": left,
+                  "notion_error": "не удалось удалить строки из Notion — удалите вручную" if left else None}
+        await self.store.update_promo(pid, fields)
+        doc.update(fields)
+        return doc
+
+    def status_line(self, doc: dict) -> str:
+        if doc.get("status") == "archived":
+            return "📦 <i>В архиве — итоги прошли</i>"
+        if doc.get("status") != "joined":
+            return "⚠️ " + html.escape(doc["notion_error"]) if doc.get("notion_error") else ""
+        line = "✅ <b>Участвую</b>"
+        if doc.get("notion_blocks"):
+            line += f" · 📝 в Notion: {len(doc['notion_blocks'])} стр."
+        elif doc.get("notion_error"):
+            line += f"\n⚠️ Notion: {html.escape(doc['notion_error'])}"
+        elif not doc.get("notion_name"):
+            line += " · формат Notion для этой акции ещё не задан"
+        elif not self.plans:
+            line += " · Notion не подключён (нет NOTION_TOKEN)"
+        return line
+
+    def buttons(self, doc: dict, cb: Callable[[str], str]) -> List[Tuple[str, str]]:
+        if doc.get("status") != "joined":
+            return [("✅ Участвую", cb("j"))]
+        out = [("❌ Не участвую", cb("u"))]
+        if doc.get("notion_error") and self.plans and doc.get("notion_name") and not doc.get("notion_blocks"):
+            out.append(("🔁 Повторить Notion", cb("n")))
+        return out
+
+    def view(self, doc: dict) -> str:
+        line = self.status_line(doc)
+        return doc.get("html", html.escape(doc.get("title", ""))) + (f"\n\n{line}" if line else "")
+
+    async def tick(self):
+        """Напоминания: за час до финиша и в момент/день итогов; после итогов — в архив."""
+        now = self.clock() * 1000
+        for doc in await self.store.list_promos("joined"):
+            pid, title = doc["_id"], html.escape(doc.get("title") or "")
+            end, result = int(doc.get("end") or 0), int(doc.get("result") or 0)
+            link = f"\n🔗 {html.escape(doc['url'])}" if doc.get("url") else ""
+            if end and not doc.get("reminded_finish") and now >= end - REMIND_BEFORE_FINISH_MIN * 60_000:
+                if now < end:
+                    await self.send(f"⏰ <b>Через {max(1, round((end - now) / 60_000))} мин финиш</b>: {title}\n"
+                                    f"🏁 {fmt_dt(end)} (Киев) — хедж, если ещё не сделан{link}", False)
+                await self.store.update_promo(pid, {"reminded_finish": True})
+            if result:
+                due = day_at(result, RESULT_DAY_REMIND_HOUR) if doc.get("result_date_only") else result
+                if not doc.get("reminded_result") and now >= due:
+                    if now < due + REMIND_LATE_LIMIT_MS:
+                        when = "сегодня" if doc.get("result_date_only") else fmt_dt(result)
+                        await self.send(f"🏆 <b>Итоги {when}</b>: {title} — проверить награду и продать{link}", False)
+                    await self.store.update_promo(pid, {"reminded_result": True})
+                archive_at = (day_at(result, 0) + DAY_MS) if doc.get("result_date_only") else result + REMIND_LATE_LIMIT_MS
+            else:
+                archive_at = end + DAY_MS if end else 0
+            if archive_at and now >= archive_at:
+                await self.store.update_promo(pid, {"status": "archived", "archived_at": self.clock()})
+
+
 # ---------------------------------------------------------------- движок
 
 class SupportEngine:
-    def __init__(self, store, send: Callable[[str, bool], Awaitable[bool]], watchers: Dict[str, Watcher] = WATCHERS,
-                 clock: Callable[[], float] = now_ts):
+    def __init__(self, store, send: Callable[..., Awaitable[bool]], watchers: Dict[str, Watcher] = WATCHERS,
+                 clock: Callable[[], float] = now_ts, promos: Optional[Promos] = None):
         self.store = store
-        self.send = send
+        self.send = send                  # send(text, silent, markup=None) -> доставлено ли
         self.watchers = watchers
         self.clock = clock
+        self.promos = promos or Promos(store, None, send, clock)
         self._lock = asyncio.Lock()
 
     async def seed_defaults(self):
@@ -558,7 +741,9 @@ class SupportEngine:
             for item in items:
                 if item.key in seen_set:
                     continue
-                if await self.send(await watcher.render_new(item), False):
+                doc = await self.promos.remember(watcher, item)
+                pid = doc["_id"]
+                if await self.send(doc["html"], False, kb([self.promos.buttons(doc, lambda op: f"p{op}|{pid}")])):
                     seen.append(item.key)
                     seen_set.add(item.key)
                 else:
@@ -571,13 +756,21 @@ class SupportEngine:
 # ---------------------------------------------------------------- бот
 
 CMD_ALIASES = {"tasks": "tasks", "задачи": "tasks", "list": "tasks", "add": "add", "добавить": "add",
+               "my": "my", "мои": "my", "active": "active", "акции": "active",
                "help": "help", "start": "help", "помощь": "help"}
 BOT_COMMANDS = [
+    {"command": "my", "description": "Акции, в которых участвую"},
+    {"command": "active", "description": "Идущие сейчас акции — отметить участие"},
     {"command": "tasks", "description": "Активные наблюдения"},
     {"command": "add", "description": "Добавить наблюдение из каталога"},
     {"command": "help", "description": "Справка"},
 ]
-USAGE = ("<b>Наблюдения</b>\n"
+USAGE = ("<b>Акции</b>\n"
+         "Под каждой новой акцией — кнопка ✅ Участвую: акция попадает в /my, даты финиша и итогов — в Notion "
+         "(страница Plans), бот напомнит за час до финиша и в день итогов. ❌ Не участвую — убирает из списка и из Notion.\n"
+         "/my — где участвую сейчас (+ архив)\n"
+         "/active — все идущие сейчас акции, в т.ч. присланные раньше, с кнопкой участия\n\n"
+         "<b>Наблюдения</b>\n"
          "/tasks — список: 🔁 постоянные и ⏳ до даты; по нажатию — пауза, проверить сейчас, удалить\n"
          "/add — добавить наблюдение из каталога\n\n"
          "Свободным текстом («следи за …») — скоро: запрос разберёт ИИ и предложит задачу. "
@@ -648,8 +841,93 @@ class SupportBot:
             lines.append("\nВсе наблюдения из каталога уже добавлены.")
         return "\n".join(lines), kb([[(f"➕ {w.title}", f"ad|{w.type}")] for w in free] + [[("← К списку", "L")]])
 
+    # --- акции
+
+    def _promo_line(self, doc: dict) -> str:
+        end, result = int(doc.get("end") or 0), int(doc.get("result") or 0)
+        parts = [f"🏁 {fmt_dt(end)}"] if end else []
+        if result:
+            parts.append(f"🏆 {fmt_d(result) if doc.get('result_date_only') else fmt_dt(result)}")
+        return f"• <b>{html.escape(doc.get('title') or '')}</b>" + (f"\n   {' · '.join(parts)}" if parts else "")
+
+    async def screen_my(self):
+        joined = sorted(await self.store.list_promos("joined"), key=lambda d: int(d.get("end") or 0))
+        archive = [("📦 Архив", "AR")]
+        if not joined:
+            return ("Сейчас ни в чём не участвую. Нажмите ✅ Участвую под акцией или откройте /active.",
+                    kb([archive + [("📋 Текущие акции", "V")]]))
+        lines = ["✅ <b>Участвую сейчас</b>"] + [self._promo_line(d) for d in joined]
+        buttons = [(d.get("title") or d["_id"], f"pc|m|{d['_id']}") for d in joined]
+        return "\n".join(lines), kb(rows(buttons, 1) + [archive])
+
+    async def screen_archive(self):
+        docs = await self.store.list_promos("archived", limit=10)
+        if not docs:
+            return "Архив пуст", kb([[("← Мои акции", "M")]])
+        lines = ["📦 <b>Архив</b> (последние 10)"] + [self._promo_line(d) for d in docs]
+        buttons = [(d.get("title") or d["_id"], f"pc|a|{d['_id']}") for d in docs]
+        return "\n".join(lines), kb(rows(buttons, 1) + [[("← Мои акции", "M")]])
+
+    async def screen_active(self):
+        types = {t["type"] for t in await self.store.load_tasks() if not t.get("paused")}
+        docs, errors = [], []
+        for wtype, watcher in self.engine.watchers.items():
+            if wtype not in types:
+                continue
+            try:
+                items = await watcher.fetch({})
+            except Exception as e:
+                errors.append(f"⚠️ {html.escape(watcher.title)}: {html.escape(str(e)[:100])}")
+                continue
+            for item in items:
+                docs.append(await self.engine.promos.remember(watcher, item))
+        if not docs:
+            return "\n".join(["Сейчас акций нет."] + errors), kb([[("✅ Мои акции", "M")]])
+        docs.sort(key=lambda d: int(d.get("end") or 0))
+        lines = ["📋 <b>Идущие акции</b> — ✅ отмечены те, где участвую"]
+        lines += [("✅ " if d.get("status") == "joined" else "") + self._promo_line(d) for d in docs[:30]]
+        buttons = [(("✅ " if d.get("status") == "joined" else "") + (d.get("title") or d["_id"]), f"pc|v|{d['_id']}")
+                   for d in docs[:30]]
+        return "\n".join(lines + errors), kb(rows(buttons, 1) + [[("✅ Мои акции", "M")]])
+
+    BACK = {"m": ("← Мои акции", "M"), "v": ("← Текущие акции", "V"), "a": ("← Архив", "AR")}
+
+    async def screen_promo(self, origin: str, pid: str):
+        doc = await self.store.get_promo(pid)
+        back = self.BACK.get(origin, self.BACK["m"])
+        if not doc:
+            return "Акция не найдена", kb([[back]])
+        return self.engine.promos.view(doc), kb([self.engine.promos.buttons(doc, lambda op: f"c{op}|{origin}|{pid}"), [back]])
+
+    async def promo_action(self, op: str, pid: str) -> Optional[dict]:
+        promos = self.engine.promos
+        if op == "j":
+            return await promos.join(pid)
+        if op == "u":
+            return await promos.leave(pid)
+        doc = await self.store.get_promo(pid)
+        if doc and op == "n" and not doc.get("notion_blocks"):
+            await promos.write_notion(doc)
+        return doc
+
     async def handle_callback(self, data: str):
         kind, _, arg = data.partition("|")
+        if kind == "M":
+            return await self.screen_my()
+        if kind == "V":
+            return await self.screen_active()
+        if kind == "AR":
+            return await self.screen_archive()
+        if kind in ("pj", "pu", "pn"):                 # кнопки под сообщением об акции
+            doc = await self.promo_action(kind[1], arg)
+            if not doc:
+                return "Акция не найдена — откройте /active", None
+            return self.engine.promos.view(doc), kb([self.engine.promos.buttons(doc, lambda op: f"p{op}|{arg}")])
+        if kind in ("pc", "cj", "cu", "cn"):           # карточка из /my, /active, архива
+            origin, _, pid = arg.partition("|")
+            if kind != "pc" and not await self.promo_action(kind[1], pid):
+                return "Акция не найдена", kb([[self.BACK.get(origin, self.BACK["m"])]])
+            return await self.screen_promo(origin, pid)
         if kind == "L":
             return await self.screen_tasks()
         if kind == "A":
@@ -683,6 +961,10 @@ class SupportBot:
     async def handle_text(self, text: str):
         word = text.strip().split()[0].lstrip("/").split("@")[0].lower() if text.strip().startswith("/") else ""
         cmd = CMD_ALIASES.get(word)
+        if cmd == "my":
+            return await self.screen_my()
+        if cmd == "active":
+            return await self.screen_active()
         if cmd == "tasks":
             return await self.screen_tasks()
         if cmd == "add":
@@ -691,7 +973,7 @@ class SupportBot:
             return USAGE, None
         await self.store.save_request(text.strip())
         return ("📝 Запрос сохранил. Свободные запросы («следи за …») заработают, когда подключим ИИ — "
-                "тогда разберу его и предложу задачу.\nСейчас доступно: /tasks, /add"), None
+                "тогда разберу его и предложу задачу.\nСейчас доступно: /my, /active, /tasks, /add"), None
 
     async def process_update(self, update: dict, started_at: float):
         cb = update.get("callback_query")
@@ -728,12 +1010,13 @@ class SupportBot:
 
 async def engine_loop(engine: SupportEngine):
     while True:
-        try:
-            await engine.tick()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.exception(f"Support bot: ошибка цикла: {e}")
+        for step in (engine.tick, engine.promos.tick):
+            try:
+                await step()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.exception(f"Support bot: ошибка цикла: {e}")
         await asyncio.sleep(LOOP_SEC)
 
 
@@ -743,19 +1026,23 @@ async def run_support_bot():
         return
     api = BotApi(BOT_TOKEN, "Support bot")
 
-    async def send(text: str, silent: bool) -> bool:
+    async def send(text: str, silent: bool, markup: Optional[dict] = None) -> bool:
         ok = False
+        extra = {"reply_markup": markup} if markup else {}
         for chat in CHAT_IDS:
             try:
                 await api.call("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
-                               disable_web_page_preview=True, disable_notification=silent)
+                               disable_web_page_preview=True, disable_notification=silent, **extra)
                 ok = True
             except Exception as e:
                 logger.error(f"Support bot: не доставлено в {_mask(chat)}: {api.clean(e)}")
         return ok
 
     store = SupportStore()
-    engine = SupportEngine(store, send)
+    plans = NotionPlans(NotionApi(NOTION_TOKEN), NOTION_PLANS_PAGE_ID) if NOTION_TOKEN and NOTION_PLANS_PAGE_ID else None
+    if not plans:
+        logger.warning("Support bot: NOTION_TOKEN / NOTION_PLANS_PAGE_ID не заданы — «Участвую» без записи в Notion")
+    engine = SupportEngine(store, send, promos=Promos(store, plans, send))
     while True:
         try:
             await engine.seed_defaults()
