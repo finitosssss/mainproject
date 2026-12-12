@@ -24,7 +24,8 @@ from utils.exchanges import get_exchange_api
 from utils.telegram import _mask
 from utils.tg_bot import BotApi, kb, rows, force_reply
 from volume_tracker import (TOKEN, DB_NAME, COLLECTION_NAME, TOKENS_COLLECTION, SETTINGS_ID, parse_settings,
-                            split_pair, format_symbol_for_exchange, _get_mongo_client, MARKETS, market_category)
+                            split_pair, format_symbol_for_exchange, _get_mongo_client, MARKETS, market_category,
+                            normalize_key)
 
 logger = setup_logger("volume_bot")
 
@@ -169,7 +170,7 @@ class VolumeStore:
 
     async def load_tokens(self) -> Dict[str, dict]:
         docs = await asyncio.to_thread(lambda: list(self._db()[TOKENS_COLLECTION].find({})))
-        return {str(d.pop("_id")).upper(): d for d in docs}
+        return {normalize_key(d.pop("_id")): d for d in docs}
 
     async def get_token(self, pair: str) -> Optional[dict]:
         return await asyncio.to_thread(lambda: self._db()[TOKENS_COLLECTION].find_one({"_id": pair}))

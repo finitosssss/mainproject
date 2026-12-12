@@ -138,6 +138,15 @@ def market_category(market: str) -> str:
 def market_tag(exchange: str, market: str) -> str:
     return f"{exchange.upper()} · {'ФЬЮЧ' if market == 'futures' else 'СПОТ'}"
 
+def normalize_key(raw) -> str:
+    """_id документа пары → ключ «ПАРА:рынок»: пара заглавными, рынок строчными (BTCUSDT:spot).
+    Раньше переводился в верхний регистр весь ключ — получалось BTCUSDT:SPOT, и бот не узнавал свои пары."""
+    s = str(raw).strip()
+    if ":" not in s:
+        return s.upper()                 # старый формат без рынка
+    pair, market = s.split(":", 1)
+    return f"{pair.upper()}:{market.lower()}"
+
 def build_exchange_configs(tokens: Dict[str, Dict]) -> List[Dict]:
     """Токены → список «биржа + рынок + токены» (формат, с которым работают мониторы). Пауза — пропуск.
     Ключ токена — «ПАРА:рынок» (BTCUSDT:spot, BTCUSDT:futures): у спота и фьючерса пары свои пороги."""
@@ -161,7 +170,7 @@ def _fetch_exchanges_config_from_mongo() -> Optional[List[Dict]]:
         _SETTINGS = parse_settings(db[COLLECTION_NAME].find_one({"_id": SETTINGS_ID}))
         if not _SETTINGS["global_tracking"]:
             return []
-        tokens = {str(d.pop("_id")).upper(): d for d in db[TOKENS_COLLECTION].find({})}
+        tokens = {normalize_key(d.pop("_id")): d for d in db[TOKENS_COLLECTION].find({})}
         return build_exchange_configs(tokens)
     except Exception as e:
         logger.error(f"Error fetching configs from Mongo: {e}")
