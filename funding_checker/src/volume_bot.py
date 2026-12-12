@@ -30,7 +30,8 @@ from volume_tracker import (TOKEN, DB_NAME, COLLECTION_NAME, TOKENS_COLLECTION, 
 logger = setup_logger("volume_bot")
 
 ADMIN_IDS = {c.strip() for c in os.getenv("VOLUME_TRACKER_ADMIN_IDS", "").split(",") if c.strip()}
-EXCHANGES = ["Binance", "Bybit", "OKX", "Bitget", "BingX", "Gate", "Hyperliquid", "Asterdex"]
+EXCHANGES = ["Binance", "Bybit", "OKX", "Bitget", "BingX", "Gate", "Hyperliquid", "Asterdex"]   # порядок = индексы в callback
+PICK_EXCHANGES = ["Binance", "Bybit", "OKX"]   # что бот предлагает выбрать (решение владельца 2026-12-12)
 
 PAIR_RE = re.compile(r"[A-Z0-9]{3,20}")
 TICKER_RE = re.compile(r"[A-Za-z0-9_\-@]{1,30}")
@@ -279,10 +280,10 @@ class VolumeBot:
         cached = self._avail.get(key)
         if cached and self.clock() - cached[0] < AVAIL_CACHE_SEC:
             return list(cached[1])
-        symbols = {ex: format_symbol_for_exchange(pair, ex, market) for ex in EXCHANGES}
+        symbols = {ex: format_symbol_for_exchange(pair, ex, market) for ex in PICK_EXCHANGES}
         found = await asyncio.gather(*(self.candles_check(ex, symbols[ex], market) if symbols[ex] else _false()
-                                       for ex in EXCHANGES))
-        res = [ex for ex, ok in zip(EXCHANGES, found) if ok]
+                                       for ex in PICK_EXCHANGES))
+        res = [ex for ex, ok in zip(PICK_EXCHANGES, found) if ok]
         self._avail[key] = (self.clock(), res)
         return list(res)
 
@@ -338,8 +339,8 @@ class VolumeBot:
         shown = [ex for ex in EXCHANGES if ex in avail or ex in d.exchanges or ex in d.symbols]
         buttons = [(f"{'✅' if ex in d.exchanges else '▫️'} {ex}", f"et|{did}|{EXCHANGES.index(ex)}") for ex in shown]
         text = (f"🏦 {d.title} — на каких биржах следить?\n"
-                f"<i>Показаны биржи, где есть {MARKET_WHAT[d.market]}. Нет нужной (биржа называет пару иначе) — "
-                f"«✏️ Свой тикер».</i>")
+                f"<i>Отметьте нужные. Показаны биржи из {', '.join(PICK_EXCHANGES)}, где есть {MARKET_WHAT[d.market]}. "
+                f"Нет нужной (биржа называет пару иначе) — «✏️ Свой тикер».</i>")
         if not shown:
             text += f"\n\n⚠️ Нигде нет: {MARKET_WHAT[d.market]}."
         return text, kb(rows(buttons, 2) + [[("✏️ Свой тикер", f"eo|{did}"), ("Готово ✓", f"c|{did}")]])
@@ -348,7 +349,8 @@ class VolumeBot:
         d = self._draft(did)
         if not d:
             return STALE, None
-        buttons = [(f"{ex}: {d.symbol_for(ex)}", f"eoi|{did}|{i}") for i, ex in enumerate(EXCHANGES)]
+        buttons = [(f"{ex}: {d.symbol_for(ex)}", f"eoi|{did}|{EXCHANGES.index(ex)}")
+                   for ex in EXCHANGES if ex in PICK_EXCHANGES or ex in d.exchanges or ex in d.symbols]
         reset = [(f"↺ {ex}", f"eor|{did}|{EXCHANGES.index(ex)}") for ex in d.symbols]
         return (f"✏️ {d.title} — свой тикер для биржи\n"
                 f"<i>Нужен, если биржа называет пару иначе. Сейчас у кнопок — тикер, который будет запрошен.</i>",
@@ -397,9 +399,9 @@ class VolumeBot:
             return await self.card(self._new_id(Draft.from_doc(key, existing)))
         avail = await self.available(pair, market)
         if not avail:
-            return (f"{MARKET_WHAT[market].capitalize()} <b>{html.escape(pair)}</b> нет ни на одной бирже ({', '.join(EXCHANGES)}).\n"
+            return (f"{MARKET_WHAT[market].capitalize()} <b>{html.escape(pair)}</b> нет ни на одной бирже ({', '.join(PICK_EXCHANGES)}).\n"
                     f"Проверьте написание: нужна полная пара, например <code>BTCUSDT</code>.", None)
-        return await self.card(self._new_id(Draft(pair, list(avail), market=market)))
+        return await self.screen_exchanges(self._new_id(Draft(pair, [], market=market)))   # биржи выбирает владелец
 
     async def save(self, did: str) -> Screen:
         d = self._draft(did)
