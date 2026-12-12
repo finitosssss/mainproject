@@ -1,16 +1,22 @@
 """Earn Tracker — фарм процентов Simple Earn с хеджем шортом.
 
-1) Сводки утром и вечером (по умолчанию 08:00 и 18:00 по Киеву): топ-N токенов с наибольшей разницей
-   ставок Simple Earn (гибкие продукты) между Binance, Bybit и OKX, под каждым — текущий фандинг перпа
-   на Binance, OKX и Bybit, и блок «Ваши позиции».
-2) Позиции — токены, где держите Earn и шорт-хедж (команда /add). Алерты только по ним:
-   • чистая доходность = ставка Earn + фандинг шорта в годовых — ниже порога (по умолчанию 0%).
-     Подтверждение проверками, повтор со звуком только при заметном ухудшении, тихое «✅» при восстановлении;
-   • фандинг на бирже хеджа ниже порога — только в момент расчёта (окно перед расчётом), не чаще раза
-     на расчёт, повтор при росте уровня, тихое «✅» при восстановлении.
+1) Сводки утром и вечером (по умолчанию 08:00 и 18:00 по Киеву): топ-N токенов по чистой доходности
+   (лучший Earn + фандинг самого дешёвого шорта из Binance, OKX, Bybit), под каждым — фандинг на трёх биржах,
+   блок «Ваши позиции» и кнопка «✅ Участвую» (токены сводки — в состоянии list:<id>).
+2) Позиции (вилка Earn + шорт): «✅ Участвую» или /add → биржа Earn → биржа шорта → количество → маржа USDT (кросс).
+   Цена входа фиксируется сама (перп биржи хеджа или Binance/Bybit/OKX). Алерты:
+   • выгодность: чистая = Earn (с учётом ступеней на ваше количество) + средний фандинг за funding_avg_hours;
+     🟢 / 🟡 ниже net_warn_apr / 🔴 ниже min_net_apr; состояние должно продержаться net_confirm_min минут,
+     ухудшение — со звуком (+ подсказка, если шорт на другой бирже дешевле), улучшение — тихо и с запасом
+     net_rearm_pp; одно и то же состояние — не чаще раза в net_cooldown_h часов;
+   • цена (риск шорта): рост от базы на price_levels (🟡/🟠/🔴), резкий рост за окна sharp_minutes на sharp_pct,
+     путь до примерной ликвидации liq_levels %; всё — одним сообщением, повтор только на более высоком уровне,
+     уровень взводится после отката; «🔁 Перебалансировал» переносит базу на текущую цену;
+   • фандинг на бирже хеджа ниже порога — только в окне перед расчётом, не чаще раза на расчёт.
 3) Команды боту (только из чатов EARN_TRACKER_CHAT_IDS): /add, /edit, /delete, /list, /top, /help.
-   Биржи позиции выбираются кнопками (Earn → шорт-хедж или «без хеджа» → подтверждение), чтобы их нельзя
-   было перепутать; данные выбора лежат в callback_data кнопок, поэтому диалог переживает перезапуск.
+   Биржи — кнопками, количество и маржа — числом в чат; данные выбора лежат в callback_data кнопок.
+   Путь до ликвидации ≥ wake_liq_level-го уровня (70%) — будильник: повтор со звуком каждые wake_repeat_sec
+   до wake_minutes минут, пока не нажмут «✅ Вижу» или цена не отойдёт.
 
 Фандинг шорта: положительный — шорт получает, отрицательный — платит. В годовые: ставка за расчёт ×
 (24 / интервал расчёта в часах) × 365; интервал берётся с биржи.
@@ -24,7 +30,7 @@ import re
 import time
 import html
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
@@ -35,6 +41,7 @@ from pymongo import MongoClient
 from utils.http import SessionManager
 from utils.telegram import TelegramManager, _mask
 from utils.funding import PERP_EXCHANGES, Funding, fetch_funding
+from utils import perp_market
 from utils.tg_bot import BotApi, kb as _kb, rows as _rows, force_reply
 from utils.logger import setup_logger
 
@@ -52,6 +59,8 @@ POSITIONS_COLLECTION = "earn_tracker_positions"
 STATE_COLLECTION = "earn_tracker_state"
 DIGEST_STATE_ID = "digest"
 POS_STATE_PREFIX = "pos:"
+LIST_STATE_PREFIX = "list:"           # токены отправленной сводки — для кнопки «✅ Участвую»
+KEEP_DIGEST_LISTS = 14
 
 EARN_REFRESH_SEC = 300                # ставки Earn меняются не чаще раза в час — 5 минут достаточно
 DIGEST_GRACE = timedelta(hours=2)     # если контейнер лежал в 08:00 — сводка придёт в течение 2 часов
@@ -76,13 +85,28 @@ SCHEMA: Dict[str, Tuple[str, object]] = {
     "check_interval_sec":        ("positions.check_interval_sec", 60),
     "confirm_checks":            ("positions.confirm_checks", 2),
     "min_net_apr":               ("positions.min_net_apr", 0.0),
+    "net_warn_apr":              ("positions.net_warn_apr", 20.0),
     "net_rearm_pp":              ("positions.net_rearm_pp", 10.0),
-    "net_escalation_pp":         ("positions.net_escalation_pp", 30.0),
+    "net_confirm_min":           ("positions.net_confirm_min", 60),
+    "net_cooldown_h":            ("positions.net_cooldown_h", 6.0),
+    "funding_avg_hours":         ("positions.funding_avg_hours", 8.0),
+    "price_levels":              ("positions.price_levels", [3.0, 5.0, 10.0]),
+    "price_rearm_pp":            ("positions.price_rearm_pp", 1.5),
+    "sharp_minutes":             ("positions.sharp_minutes", [15, 60, 240]),
+    "sharp_pct":                 ("positions.sharp_pct", [3.0, 5.0, 10.0]),
+    "liq_levels":                ("positions.liq_levels", [50.0, 70.0, 85.0]),
+    "maint_margin_pct":          ("positions.maint_margin_pct", 1.0),
+    "wake_liq_level":            ("positions.wake_liq_level", 2),
+    "wake_repeat_sec":           ("positions.wake_repeat_sec", 60),
+    "wake_minutes":              ("positions.wake_minutes", 30),
     "funding_threshold":         ("positions.funding_threshold", -0.1),
     "funding_level_multipliers": ("positions.funding_level_multipliers", [1, 3, 10]),
     "funding_window_min":        ("positions.funding_window_min", 10),
     "funding_rearm_ratio":       ("positions.funding_rearm_ratio", 0.2),
 }
+RISK_NAME = {1: "низкий", 2: "средний", 3: "высокий"}
+LIQ_REARM_PP = 10.0                  # уровень «до ликвидации» взводится снова после отката на 10 п.п. пути
+HEDGE_TIP_PP = 20.0                  # подсказать другую биржу для шорта, если там дешевле на 20+ п.п. годовых
 # Биржи, чей текущий фандинг показывается под каждым токеном в сводке; на лучшей из них считается хедж
 DIGEST_FUNDING_EXCHANGES = ["Binance", "OKX", "Bybit"]
 DIGEST_FUNDING_CONCURRENCY = 6       # одновременных запросов фандинга при сборе сводки
@@ -96,6 +120,14 @@ DEFAULT_SETTINGS = {key: default for key, (_, default) in SCHEMA.items()}
 class Rate:
     apr: float                    # % годовых: максимальная ставка гибкого продукта
     cap: Optional[float] = None   # для ступенчатой ставки — до какого объёма токенов она действует
+    base: Optional[float] = None  # ставка сверх cap (если биржа её отдаёт)
+
+
+def effective_apr(rate: "Rate", amount: Optional[float]) -> float:
+    """Средняя ставка на amount токенов: максимум только на первые cap, дальше — base."""
+    if not rate.cap or not amount or amount <= rate.cap or rate.base is None:
+        return rate.apr
+    return (rate.apr * rate.cap + rate.base * (amount - rate.cap)) / amount
 
 
 def _num(value) -> Optional[float]:
@@ -139,12 +171,14 @@ async def fetch_binance() -> Dict[str, Rate]:
                 apy = _num(product.get("apy"))      # уже включает бонус ступенчатой ставки
                 if apy is None:
                     continue
-                cap = None
+                cap = base = None
                 tiers = [t for t in (product.get("apyTierOption") or []) if _num(t.get("ratio")) is not None]
                 if tiers:
                     top = max(tiers, key=lambda t: _num(t.get("ratio")))
                     cap = _num(top.get("endAmount"))
-                rate = Rate(apy * 100, cap)
+                    market = _num(product.get("marketApr"))      # сверх лимита — рыночная ставка без бонуса
+                    base = market * 100 if market is not None else None
+                rate = Rate(apy * 100, cap, base)
                 if asset and (asset not in out or rate.apr > out[asset].apr):
                     out[asset] = rate
         total = int(_num(body.get("total")) or 0)
@@ -166,13 +200,18 @@ async def fetch_bybit() -> Dict[str, Rate]:
         if item.get("status") != "Available" or not item.get("coin"):
             continue
         best, cap = _num(item.get("estimateApr")), None
+        tier_aprs = []
         for tier in item.get("tierAprDetails") or []:
             apr = _num(tier.get("estimateApr"))
-            if apr is not None and (best is None or apr > best):
+            if apr is None:
+                continue
+            tier_aprs.append(apr)
+            if best is None or apr > best:
                 upper = _num(tier.get("max"))
                 best, cap = apr, (upper if upper and upper > 0 else None)
         if best is not None:
-            out[item["coin"]] = Rate(best, cap)
+            base = min(tier_aprs) if cap and len(tier_aprs) > 1 else None
+            out[item["coin"]] = Rate(best, cap, base)
     if not out:
         raise RuntimeError("пустой список продуктов")
     return out
@@ -263,8 +302,8 @@ def _convert(key: str, value):
         if None in out:
             raise ValueError
         return out
-    if key == "funding_level_multipliers":
-        out = [float(v) for v in value]
+    if key in ("funding_level_multipliers", "price_levels", "sharp_pct", "liq_levels", "sharp_minutes"):
+        out = [int(v) if key == "sharp_minutes" else float(v) for v in value]
         if not out or any(v <= 0 for v in out) or out != sorted(out):
             raise ValueError
         return out
@@ -315,6 +354,10 @@ class Position:
     earn_ex: str                       # где лежит Earn
     hedge_ex: Optional[str] = None     # где открыт шорт-хедж (None — без хеджа)
     entry_net: Optional[float] = None  # чистая доходность при сохранении, % годовых
+    amount: Optional[float] = None     # сколько токенов в Earn (и в шорте)
+    margin: Optional[float] = None     # USDT на фьючерсном счёте, которые держат этот шорт (кросс-маржа)
+    entry_price: Optional[float] = None
+    base_price: Optional[float] = None # от неё считается рост цены; «Перебалансировал» переносит на текущую
 
 
 class MongoStore:
@@ -324,7 +367,7 @@ class MongoStore:
             out, legacy = {}, []
             for d in col.find({}):
                 _id = str(d.pop("_id"))
-                if _id == DIGEST_STATE_ID or _id.startswith(POS_STATE_PREFIX):
+                if _id == DIGEST_STATE_ID or _id.startswith(POS_STATE_PREFIX) or _id.startswith(LIST_STATE_PREFIX):
                     out[_id] = d
                 else:
                     legacy.append(_id)
@@ -349,13 +392,18 @@ class MongoStore:
             if not earn_ex or (d.get("hedge_exchange") and not hedge_ex):
                 logger.warning(f"Earn tracker: у позиции {d.get('_id')} некорректные биржи — пропускаю")
                 continue
-            out.append(Position(str(d["_id"]).upper(), earn_ex, hedge_ex, d.get("entry_net_apr")))
+            out.append(Position(str(d["_id"]).upper(), earn_ex, hedge_ex, d.get("entry_net_apr"), d.get("amount"),
+                                d.get("margin"), d.get("entry_price"), d.get("base_price") or d.get("entry_price")))
         return out
 
     async def save_position(self, pos: Position, now: float):
-        doc = {"earn_exchange": pos.earn_ex, "hedge_exchange": pos.hedge_ex,
-               "entry_net_apr": pos.entry_net, "added_at": datetime.fromtimestamp(now, timezone.utc)}
+        doc = {"earn_exchange": pos.earn_ex, "hedge_exchange": pos.hedge_ex, "entry_net_apr": pos.entry_net,
+               "amount": pos.amount, "margin": pos.margin, "entry_price": pos.entry_price,
+               "base_price": pos.base_price, "added_at": datetime.fromtimestamp(now, timezone.utc)}
         await asyncio.to_thread(lambda: _db()[POSITIONS_COLLECTION].replace_one({"_id": pos.token}, doc, upsert=True))
+
+    async def update_position(self, token: str, fields: dict):
+        await asyncio.to_thread(lambda: _db()[POSITIONS_COLLECTION].update_one({"_id": token}, {"$set": fields}))
 
     async def delete_position(self, token: str) -> bool:
         res = await asyncio.to_thread(lambda: _db()[POSITIONS_COLLECTION].delete_one({"_id": token}))
@@ -403,16 +451,63 @@ class PositionView:
     earn_ex: Optional[str]
     earn: Optional[Rate]
     funding: Optional[Funding]
+    funding_avg: Optional[float] = None          # средний фандинг шорта за funding_avg_hours, % годовых
+    candles: List[perp_market.Candle] = field(default_factory=list)
+
+    @property
+    def earn_apr(self) -> Optional[float]:
+        return effective_apr(self.earn, self.pos.amount) if self.earn else None
+
+    @property
+    def hedge_apr(self) -> Optional[float]:
+        if self.funding_avg is not None:
+            return self.funding_avg
+        return self.funding.apr if self.funding else None
 
     @property
     def net(self) -> Optional[float]:
         if self.earn is None:
             return None
         if self.pos.hedge_ex is None:
-            return self.earn.apr               # без хеджа чистая доходность = ставка Earn
-        if self.funding is None:
+            return self.earn_apr               # без хеджа чистая доходность = ставка Earn
+        if self.hedge_apr is None:
             return None
-        return self.earn.apr + self.funding.apr
+        return self.earn_apr + self.hedge_apr
+
+    @property
+    def price(self) -> Optional[float]:
+        return self.candles[-1][3] if self.candles else None
+
+
+def liq_price(pos: Position, maint_pct: float) -> Optional[float]:
+    """Примерная цена ликвидации шорта при кросс-марже: капитал = маржа + (вход − цена) × кол-во падает до
+    поддерживающей маржи (maint_pct % от объёма по цене) → цена = (маржа + вход × кол-во) / (кол-во × (1 + mm))."""
+    if not pos.margin or not pos.amount or not pos.entry_price:
+        return None
+    return (pos.margin + pos.entry_price * pos.amount) / (pos.amount * (1 + maint_pct / 100))
+
+
+def rise_from(base: Optional[float], price: Optional[float]) -> Optional[float]:
+    return (price / base - 1) * 100 if base and price else None
+
+
+def liq_used(v: "PositionView", st: dict) -> Optional[float]:
+    """Сколько пути до ликвидации уже пройдено, % (0 — у базы, 100 — ликвидация)."""
+    liq, base, price = liq_price(v.pos, st["maint_margin_pct"]), v.pos.base_price, v.price
+    if not liq or not price or not base:
+        return None
+    if liq <= base:
+        return 100.0                    # уже за расчётной ликвидацией
+    return max(0.0, (price - base) / (liq - base) * 100)
+
+
+def net_state(net: float, st: dict) -> int:
+    """0 — выгодно, 1 — на грани (ниже net_warn_apr), 2 — в минусе (ниже min_net_apr)."""
+    return 2 if net < st["min_net_apr"] else 1 if net < st["net_warn_apr"] else 0
+
+
+def fmt_price(x: float) -> str:
+    return f"${x:.6g}"
 
 
 def _pct(x: float) -> str:
@@ -427,32 +522,68 @@ def fmt_funding(f: Funding) -> str:
     return f"{f.rate:+.4f}% / {f.interval_h:g}ч ({f.apr:+.1f}% год.)"
 
 
+NET_ICON = {0: "🟢", 1: "🟡", 2: "🔴"}
+
+
 def render_position(v: PositionView, st: dict) -> str:
     p = v.pos
-    earn_s = f"💰 Earn {p.earn_ex}: {_pct(v.earn.apr) if v.earn else 'нет данных'}"
+    if v.earn:
+        eff = v.earn_apr
+        earn_s = f"💰 Earn {p.earn_ex}: {_pct(v.earn.apr)}"
+        if p.amount and abs(eff - v.earn.apr) > 0.05:
+            earn_s += f" (на {_amount(p.amount)} токенов в среднем {_pct(eff)})"
+    else:
+        earn_s = f"💰 Earn {p.earn_ex}: нет данных"
+    lines = [f"<b>{html.escape(p.token)}</b>", "   " + earn_s]
     if p.hedge_ex is None:
-        hedge_s = "🩳 Без хеджа"
+        lines.append("   🩳 Без хеджа")
     else:
         hedge_s = f"🩳 Шорт {p.hedge_ex}: {fmt_funding(v.funding) if v.funding else 'нет данных'}"
+        if v.funding_avg is not None:
+            hedge_s += f" · ср. {st['funding_avg_hours']:g}ч {v.funding_avg:+.1f}% год."
+        lines.append("   " + hedge_s)
+    if p.amount:
+        size = f"📦 {_amount(p.amount)} токенов"
+        if p.margin:
+            size += f" · маржа {_amount(p.margin)} USDT"
+            if p.entry_price:
+                size += f" (≈ {p.amount * p.entry_price / p.margin:.1f}x)"
+        if p.entry_price:
+            size += f" · вход {fmt_price(p.entry_price)}"
+        lines.append("   " + size)
+    if p.hedge_ex and v.price:
+        rise = rise_from(p.base_price, v.price)
+        price_s = f"📈 Цена {fmt_price(v.price)}"
+        if rise is not None:
+            price_s += f" ({rise:+.1f}% от {'базы' if p.base_price != p.entry_price else 'входа'})"
+        liq = liq_price(p, st["maint_margin_pct"])
+        if liq:
+            used = liq_used(v, st)
+            price_s += f" · ликвидация ≈ {fmt_price(liq)}" + (f" (пройдено {used:.0f}%)" if used is not None else "")
+        lines.append("   " + price_s)
     net = v.net
     if net is None:
-        net_s = "Чистая: нет данных"
+        lines.append("   Чистая: нет данных")
     else:
-        icon = "✅" if net >= st["min_net_apr"] else "🚨"
         entry = f" (при сохранении {p.entry_net:+.1f}%)" if p.entry_net is not None else ""
-        net_s = f"{icon} Чистая: <b>{net:+.1f}% год.</b>{entry}"
-    return f"<b>{html.escape(p.token)}</b>\n   {earn_s}\n   {hedge_s}\n   {net_s}"
+        day = ""
+        if p.amount and v.price:
+            day = f" · ≈ ${p.amount * v.price * net / 100 / 365:,.2f}/день".replace(",", " ")
+        lines.append(f"   {NET_ICON[net_state(net, st)]} Чистая: <b>{net:+.1f}% год.</b>{entry}{day}")
+    return "\n".join(lines)
 
 
-def render_net_alert(v: PositionView, st: dict, kind: str, prev: Optional[float] = None) -> str:
-    t, net, thr = html.escape(v.pos.token), v.net, st["min_net_apr"]
-    if kind == "open":
-        head = f"🚨 <b>{t}: чистая доходность {'в минусе' if thr == 0 else f'ниже {thr:g}%'}</b>"
-    elif kind == "worse":
-        head = f"📉 <b>{t}: чистая доходность снизилась ещё</b> ({prev:+.1f}% → {net:+.1f}%)"
+def render_net_alert(v: PositionView, st: dict, state: int, worse: bool, tip: str = "") -> str:
+    t, net = html.escape(v.pos.token), v.net
+    if not worse:
+        head = f"✅ <b>{t}: вилка снова выгодна</b> ({net:+.1f}% год.)" if state == 0 else \
+            f"🟡 <b>{t}: вилка вышла из минуса, но на грани</b> ({net:+.1f}% год.)"
+    elif state == 2:
+        head = f"🔴 <b>{t}: вилка в минусе</b> — чистая {net:+.1f}% год. держится больше {st['net_confirm_min']} мин"
     else:
-        head = f"✅ <b>{t}: чистая доходность снова выше порога</b>"
-    return head + "\n\n" + render_position(v, st)
+        head = (f"🟡 <b>{t}: вилка на грани</b> — чистая {net:+.1f}% год. (ниже {st['net_warn_apr']:g}%)"
+                f" держится больше {st['net_confirm_min']} мин")
+    return head + "\n\n" + render_position(v, st) + (f"\n\n{tip}" if tip else "")
 
 
 def render_funding_alert(v: PositionView, level: int, minutes_left: float, escalated: bool) -> str:
@@ -499,14 +630,29 @@ BOT_COMMANDS = [
 ]
 USAGE = (
     "<b>Команды</b>\n"
-    "/add ТОКЕН — добавить позицию: бот спросит кнопками, где Earn и где шорт\n"
+    "✅ Участвую под сводкой — зайти в вилку из сводки\n"
+    "/add ТОКЕН — добавить позицию: где Earn, где шорт, сколько токенов, маржа\n"
     "/edit — поменять биржи позиции\n"
     "/delete — убрать позицию\n"
-    "/list — позиции, чистая доходность, кнопки «изменить/удалить»\n"
+    "/list — позиции, чистая доходность, кнопки «изменить / удалить / 🔁 перебалансировал»\n"
     "/top — сводка прямо сейчас\n\n"
     f"Earn: {', '.join(FETCHERS)}\nШорт: {', '.join(PERP_EXCHANGES)}"
 )
 TOKEN_RE = re.compile(r"[A-Z0-9]{1,20}")
+
+
+def _parse_num(text: str) -> Optional[float]:
+    t = str(text).strip().lower().replace(" ", "").replace("\u00a0", "").rstrip("x").replace(",", ".")
+    try:
+        v = float(t)
+    except ValueError:
+        return None
+    return v if v == v and v not in (float("inf"), float("-inf")) else None
+
+
+def _num_s(x: float) -> str:
+    """Число для callback_data без экспоненты: 1500, 0.25."""
+    return f"{x:.8f}".rstrip("0").rstrip(".")
 CANCEL_BTN = ("✖ Отмена", "x")
 AWAIT_TOKEN_SEC = 600                   # сколько ждать тикер после /add без аргумента
 ASK_TOKEN_KB = force_reply("Тикер, например BARD")
@@ -543,6 +689,9 @@ class EarnTracker:
         self.outage_reported: Set[str] = set()
         self.config_problems_reported: Optional[Tuple[str, ...]] = None
         self.awaiting_token: Dict[str, float] = {}   # чат → когда спросили тикер после /add без аргумента
+        self.awaiting_input: Dict[str, dict] = {}    # чат → ждём количество/маржу: {step, token, earn, hedge, amount, at}
+        self.digest_lists: Dict[str, List[str]] = {} # id сводки → её токены по порядку (кнопка «✅ Участвую»)
+        self.last_digest_tokens: List[str] = []
 
     # --- состояние ---
 
@@ -551,6 +700,8 @@ class EarnTracker:
         for state_id, doc in docs.items():
             if state_id == DIGEST_STATE_ID:
                 self.digest_sent = {k: v for k, v in doc.items() if k in ("morning", "evening")}
+            elif state_id.startswith(LIST_STATE_PREFIX):
+                self.digest_lists[state_id[len(LIST_STATE_PREFIX):]] = list(doc.get("tokens") or [])
             else:
                 self.pstate[state_id[len(POS_STATE_PREFIX):]] = doc
         logger.info(f"Earn tracker: состояние загружено (позиций с алертами: {len(self.pstate)})")
@@ -655,8 +806,39 @@ class EarnTracker:
 
     async def view(self, pos: Position, st: dict) -> PositionView:
         earn = self.earn.get(pos.earn_ex, {}).get(pos.token)
-        funding = await self._safe_funding(pos.hedge_ex, pos.token) if pos.hedge_ex else None
-        return PositionView(pos, pos.earn_ex, earn, funding)
+        if not pos.hedge_ex:
+            return PositionView(pos, pos.earn_ex, earn, None)
+        funding, candles = await asyncio.gather(self._safe_funding(pos.hedge_ex, pos.token),
+                                                self._candles(pos.hedge_ex, pos.token))
+        return PositionView(pos, pos.earn_ex, earn, funding, await self._funding_avg(pos.hedge_ex, pos.token, funding, st),
+                            candles)
+
+    async def _candles(self, hedge_ex: str, token: str) -> List[perp_market.Candle]:
+        """Свечи перпа: с биржи хеджа, а если её нет среди Binance/Bybit/OKX — с первой, где перп есть."""
+        order = [hedge_ex] + [e for e in perp_market.MARKET_EXCHANGES if e != hedge_ex]
+        for ex in order:
+            if ex not in perp_market.MARKET_EXCHANGES:
+                continue
+            try:
+                c = await perp_market.candles_5m(ex, token)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"{ex} {token}: свечи не получены: {e}")
+                continue
+            if c:
+                return c
+        return []
+
+    async def _funding_avg(self, ex: str, token: str, current: Optional[Funding], st: dict) -> Optional[float]:
+        """Средний фандинг за funding_avg_hours (прошедшие расчёты + текущий), % годовых; None — истории нет."""
+        if current is None:
+            return None
+        hist = await perp_market.funding_history(ex, token, st["funding_avg_hours"])
+        if hist is None:
+            return None
+        rates = [r for _, r in hist] + [current.rate]
+        return sum(rates) / len(rates) * (24 / current.interval_h) * 365
 
     # --- позиции: алерты ---
 
@@ -670,38 +852,164 @@ class EarnTracker:
         for v in views:
             await self._check_net(v, st)
             if v.pos.hedge_ex:
+                await self._check_price(v, st)
                 await self._check_funding(v, st)
 
     async def _check_net(self, v: PositionView, st: dict):
+        """Выгодность вилки: 🟢 / 🟡 (ниже net_warn_apr) / 🔴 (ниже min_net_apr), по среднему фандингу.
+        Новое состояние должно продержаться net_confirm_min минут. Ухудшение — со звуком, улучшение — тихо
+        и только с запасом net_rearm_pp. Одно и то же состояние — не чаще раза в net_cooldown_h часов."""
         net, token = v.net, v.pos.token
         if net is None:
             return                      # нет данных — не делаем выводов
         s = self.pstate.setdefault(token, {})
-        confirm = max(1, st["confirm_checks"])
-        if not s.get("net_open"):
-            if self._streak((token, "net_bad"), net < st["min_net_apr"]) >= confirm:
-                if await self.send(render_net_alert(v, st, "open"), False):
-                    s["net_open"], s["net_alerted"] = True, net
-                    self.streaks.pop((token, "net_bad"), None)
-                    await self._save_pos_state(token)
-            return
-        ok = net >= st["min_net_apr"] + st["net_rearm_pp"]
-        if self._streak((token, "net_ok"), ok) >= confirm:
-            if await self.send(render_net_alert(v, st, "recover"), True):
-                s.pop("net_open", None)
-                s.pop("net_alerted", None)
-                self.streaks.pop((token, "net_ok"), None)
+        cur = s.get("net_state", 0)
+        raw = net_state(net, st)
+        if raw < cur:                   # улучшение засчитываем только с запасом, чтобы не дёргаться у порога
+            raw = net_state(net - st["net_rearm_pp"], st)
+            raw = min(max(raw, 0), cur)
+        now = self.clock()
+        if raw == cur:
+            if s.pop("net_cand", None) is not None:
+                s.pop("net_cand_at", None)
                 await self._save_pos_state(token)
             return
-        if ok:
+        if s.get("net_cand") != raw:
+            s["net_cand"], s["net_cand_at"] = raw, now
+            await self._save_pos_state(token)
             return
-        worse = net <= s.get("net_alerted", net) - st["net_escalation_pp"]
-        if self._streak((token, "net_worse"), worse) >= confirm:
-            prev = s.get("net_alerted", net)
-            if await self.send(render_net_alert(v, st, "worse", prev), False):
-                s["net_alerted"] = net
-                self.streaks.pop((token, "net_worse"), None)
-                await self._save_pos_state(token)
+        if now - s.get("net_cand_at", now) < st["net_confirm_min"] * 60:
+            return
+        worse = raw > cur
+        sent_at = s.setdefault("net_sent", {})
+        key = f"{raw}{'w' if worse else 'b'}"
+        quiet = now - sent_at.get(key, 0) < st["net_cooldown_h"] * 3600
+        if not quiet:
+            tip = await self._hedge_tip(v) if worse else ""
+            if not await self.send(render_net_alert(v, st, raw, worse, tip), not worse):
+                return                  # не доставили — попробуем на следующем проходе
+            sent_at[key] = now
+        s["net_state"] = raw
+        s.pop("net_cand", None)
+        s.pop("net_cand_at", None)
+        await self._save_pos_state(token)
+
+    async def _broadcast(self, text: str, kb: dict) -> bool:
+        """Сообщение со звуком и кнопками во все чаты трекера."""
+        ok = False
+        for chat in sorted(self.allowed_chats):
+            ok = await self.tg.reply(chat, text, kb) or ok
+        return ok
+
+    async def _hedge_tip(self, v: PositionView) -> str:
+        """Подсказка, если шорт на другой из Binance/OKX/Bybit заметно дешевле (по текущему фандингу)."""
+        if not v.pos.hedge_ex or v.funding is None:
+            return ""
+        others = [ex for ex in DIGEST_FUNDING_EXCHANGES if ex != v.pos.hedge_ex]
+        found = [f for f in await asyncio.gather(*(self._safe_funding(ex, v.pos.token) for ex in others)) if f]
+        if not found:
+            return ""
+        best = max(found, key=lambda f: f.apr)
+        if best.apr - v.funding.apr < HEDGE_TIP_PP:
+            return ""
+        return (f"💡 Шорт на {best.exchange} сейчас дешевле: {best.apr:+.1f}% год. против "
+                f"{v.funding.apr:+.1f}% на {v.pos.hedge_ex}")
+
+    async def _check_price(self, v: PositionView, st: dict):
+        """Рост цены — риск для шорта. Три сигнала в одном сообщении:
+        • от базы (вход или последняя перебалансировка): price_levels, повтор только на более высоком уровне,
+          уровень «взводится» снова, когда цена откатится на price_rearm_pp ниже него;
+        • резкий рост за окна sharp_minutes на sharp_pct; повтор — только если цена выросла ещё на первый уровень
+          от прошлого такого сигнала или риск стал выше;
+        • путь до ликвидации (если указана маржа): liq_levels % пройдено; от wake_liq_level — будильник (повторы до «✅ Вижу»)."""
+        price, token = v.price, v.pos.token
+        if not price:
+            return
+        s = dict(self.pstate.get(token) or {})     # копия: если сообщение не уйдёт, состояние не меняем
+        lv = st["price_levels"]
+        level, lines, changed, wake = 0, [], False, False
+        now = self.clock()
+
+        rise = rise_from(v.pos.base_price, price)
+        if rise is not None:
+            alerted = s.get("price_lvl", 0)
+            while alerted and rise < lv[alerted - 1] - st["price_rearm_pp"]:
+                alerted -= 1
+            now_lvl = sum(1 for x in lv if rise >= x)
+            if now_lvl > alerted:
+                level = max(level, now_lvl)
+                lines.append(f"📈 {rise:+.1f}% от {'базы' if v.pos.base_price != v.pos.entry_price else 'входа'}"
+                             f" ({fmt_price(v.pos.base_price)} → {fmt_price(price)})")
+                alerted = now_lvl
+            if alerted != s.get("price_lvl", 0):
+                s["price_lvl"], changed = alerted, True
+
+        sharp = [(m, r) for m, pct in zip(st["sharp_minutes"], st["sharp_pct"])
+                 for r in [perp_market.rise_pct(v.candles, m)] if r is not None and r >= pct]
+        if sharp:
+            m, r = max(sharp, key=lambda x: x[1])
+            sharp_lvl = max(1, sum(1 for x in lv if r >= x))
+            last_price, last_lvl = s.get("sharp_price"), s.get("sharp_lvl", 0)
+            if last_price is None or price >= last_price * (1 + lv[0] / 100) or sharp_lvl > last_lvl:
+                level = max(level, sharp_lvl)
+                lines.append(f"⚡ Резкий рост: +{r:.1f}% за {m if m < 60 else m // 60}{' мин' if m < 60 else ' ч'}")
+                s["sharp_price"], s["sharp_lvl"], changed = price, sharp_lvl, True
+        elif s.get("sharp_price") and rise is not None and rise < lv[0] - st["price_rearm_pp"]:
+            s.pop("sharp_price", None)          # всё успокоилось — следующий памп снова сообщим
+            s.pop("sharp_lvl", None)
+            changed = True
+
+        used = liq_used(v, st)
+        if used is not None:
+            liq_alerted = s.get("liq_lvl", 0)
+            while liq_alerted and used < st["liq_levels"][liq_alerted - 1] - LIQ_REARM_PP:
+                liq_alerted -= 1
+            now_liq = sum(1 for x in st["liq_levels"] if used >= x)
+            if now_liq > liq_alerted:
+                level = max(level, now_liq)
+                liq = liq_price(v.pos, st["maint_margin_pct"])
+                lines.append(f"☠️ До ликвидации пройдено {used:.0f}% пути (≈ {fmt_price(liq)}, маржа {_amount(v.pos.margin)} USDT)")
+                if now_liq >= st["wake_liq_level"]:
+                    wake = True             # будильник: повторы до «✅ Вижу»
+                    s["alarm"] = {"until": now + st["wake_minutes"] * 60, "next": now + st["wake_repeat_sec"], "n": 0}
+                liq_alerted = now_liq
+            if liq_alerted != s.get("liq_lvl", 0):
+                s["liq_lvl"], changed = liq_alerted, True
+        stop_alarm = s.get("alarm") and (used is None or s.get("liq_lvl", 0) < st["wake_liq_level"])
+
+        if lines:
+            head = f"{LEVEL_EMOJI.get(min(level, 3), '🔴')} <b>{html.escape(token)}: цена растёт — риск для шорта " \
+                   f"{v.pos.hedge_ex} ({RISK_NAME.get(min(level, 3), 'высокий')})</b>"
+            text = head + "\n" + "\n".join(lines) + "\n\n" + render_position(v, st) + \
+                "\n\n<i>Добавили маржу или переоткрыли шорт — /list → позиция → «🔁 Перебалансировал».</i>"
+            if wake:
+                text += (f"\n\n🚨 <b>Будильник:</b> буду повторять каждые {st['wake_repeat_sec']} с "
+                         f"(до {st['wake_minutes']} мин), пока не нажмёте «✅ Вижу»")
+                ok = await self._broadcast(text, _kb([[("✅ Вижу", f"ack|{token}")]]))
+            else:
+                ok = await self.send(text, False)
+            if not ok:
+                return                          # не доставили — состояние не сохраняем, повторим
+        elif stop_alarm:
+            s.pop("alarm", None)
+            changed = True
+            await self.send(f"✅ <b>{html.escape(token)}: цена отошла от ликвидации</b> — будильник остановлен", True)
+        elif s.get("alarm"):
+            alarm = s["alarm"]
+            if now >= alarm["until"]:
+                s.pop("alarm", None)
+                changed = True
+            elif now >= alarm["next"]:
+                liq = liq_price(v.pos, st["maint_margin_pct"])
+                text = (f"🚨🚨 <b>{html.escape(token)}: ликвидация близко!</b> Пройдено {used:.0f}% пути · цена "
+                        f"{fmt_price(price)} · ликвидация ≈ {fmt_price(liq)} · шорт {v.pos.hedge_ex}\n"
+                        f"Повтор {alarm['n'] + 1} — нажмите «✅ Вижу», чтобы остановить")
+                if await self._broadcast(text, _kb([[("✅ Вижу", f"ack|{token}")]])):
+                    alarm.update(next=now + st["wake_repeat_sec"], n=alarm["n"] + 1)
+                    changed = True
+        if changed:
+            self.pstate[token] = s
+            await self._save_pos_state(token)
 
     async def _check_funding(self, v: PositionView, st: dict):
         f, token = v.funding, v.pos.token
@@ -773,6 +1081,7 @@ class EarnTracker:
                 ranked.append((r[0], token, s, r[1], fs))
         ranked.sort(key=lambda x: x[0], reverse=True)
         ranked = ranked[:max(1, min(50, st["top_n"]))]
+        self.last_digest_tokens = [token for _, token, *_ in ranked]
 
         blocks, tiered = [], False
         for i, (net, token, s, hedge, fs) in enumerate(ranked, 1):
@@ -799,13 +1108,36 @@ class EarnTracker:
                   f" хедж — лучший фандинг из {', '.join(DIGEST_FUNDING_EXCHANGES)})")
         return chunk_messages(header, blocks)
 
-    async def _send_chunks(self, chat_id: Optional[str], texts: List[str]) -> bool:
-        """Первое сообщение со звуком, остальные без. True — если первое доставлено."""
+    async def _remember_digest(self) -> Optional[dict]:
+        """Кнопка «✅ Участвую» под сводкой; токены сводки — в состоянии (переживают перезапуск)."""
+        if not self.last_digest_tokens:
+            return None
+        lid = str(int(self.clock()))
+        self.digest_lists[lid] = list(self.last_digest_tokens)
+        try:
+            await self.store.save_state(LIST_STATE_PREFIX + lid, {"tokens": self.digest_lists[lid]})
+            for old in sorted(self.digest_lists, key=int)[:-KEEP_DIGEST_LISTS]:
+                self.digest_lists.pop(old, None)
+                await self.store.delete_state(LIST_STATE_PREFIX + old)
+        except Exception as e:
+            logger.error(f"Earn tracker: не удалось сохранить список сводки: {e}")
+        return _kb([[("✅ Участвую", f"J|{lid}")]])
+
+    async def _send_chunks(self, chat_id: Optional[str], texts: List[str], markup: Optional[dict] = None) -> bool:
+        """Первое сообщение со звуком, остальные без; кнопки — под последним. True — если первое доставлено."""
         first_ok = False
         for i, text in enumerate(texts):
             if i:
                 await self.pause(1)
-            ok = await (self.tg.reply(chat_id, text) if chat_id else self.send(text, i > 0))
+            kb = markup if i == len(texts) - 1 else None
+            if chat_id:
+                ok = await self.tg.reply(chat_id, text, kb)
+            elif kb:
+                ok = False
+                for chat in sorted(self.allowed_chats):
+                    ok = await self.tg.reply(chat, text, kb) or ok
+            else:
+                ok = await self.send(text, i > 0)
             if i == 0:
                 first_ok = ok
                 if not ok:
@@ -827,7 +1159,7 @@ class EarnTracker:
             if not texts:
                 logger.warning("Earn tracker: нет ставок для сводки — попробую на следующем проходе")
                 continue
-            if await self._send_chunks(None, texts):
+            if await self._send_chunks(None, texts, await self._remember_digest()):
                 self.digest_sent[slot] = today
                 try:
                     await self.store.save_state(DIGEST_STATE_ID, dict(self.digest_sent))
@@ -842,6 +1174,21 @@ class EarnTracker:
             return []
         cmd = CMD_ALIASES.get(parts[0].lstrip("/").split("@")[0].lower())
         args, st = parts[1:], self.settings
+        wait = self.awaiting_input.get(chat_id)
+        if cmd is None and wait and self.clock() - wait["at"] < AWAIT_TOKEN_SEC:
+            num = _parse_num(text)
+            if num is None or num <= 0:
+                what = "количество токенов, например <code>1500</code>" if wait["step"] == "amount" else \
+                    "маржу в USDT, например <code>200</code>"
+                return [(f"Не понял число. Напишите {what}", None)]
+            if wait["step"] == "amount":
+                return [await self.screen_margin(wait["token"], wait["earn"], wait["hedge"], num, chat_id)]
+            self.awaiting_input.pop(chat_id, None)
+            if wait["step"] == "rb":
+                return [await self.do_rebalance(wait["token"], num)]
+            return [await self.screen_confirm(wait["token"], wait["earn"], wait["hedge"], st, wait["amount"], num)]
+        if cmd is not None:
+            self.awaiting_input.pop(chat_id, None)
         asked = self.awaiting_token.pop(chat_id, None)
         if cmd is None and asked is not None and self.clock() - asked < AWAIT_TOKEN_SEC and len(parts) == 1:
             token = parts[0].upper().lstrip("$")          # ответ на «Какой токен добавить?»
@@ -866,24 +1213,39 @@ class EarnTracker:
             texts = await self.build_digest(st, "📊 <b>Сводка Earn по запросу</b>")
             if not texts:
                 return [("Нет данных по ставкам Earn — попробуйте через пару минут", None)]
-            await self._send_chunks(chat_id, texts)
+            await self._send_chunks(chat_id, texts, await self._remember_digest())
             return []
         return [(USAGE, None)]
 
-    async def handle_callback(self, data: str) -> Screen:
+    async def handle_callback(self, data: str, chat_id: str = "") -> Screen:
         """Нажатие кнопки → новое содержимое того же сообщения."""
         st = self.settings
         parts = data.split("|")
         kind, args = parts[0], parts[1:]
+        if kind not in ("l", "rb"):
+            self.awaiting_input.pop(chat_id, None)
         if kind == "x":
             return "Отменено", None
         if kind == "L":
             return (await self.screen_list(st))[-1]
+        if kind == "J" and len(args) == 1:
+            return self.screen_join(args[0])
         token = args[0] if args else ""
         if not TOKEN_RE.fullmatch(token):
             return "Кнопка устарела — начните заново: /add ТОКЕН", None
         if kind == "pm" and len(args) == 1:
             return await self.screen_position_menu(token)
+        if kind == "rb" and len(args) == 1:
+            return await self.screen_rebalance(token, chat_id)
+        if kind == "rbk" and len(args) == 1:
+            return await self.do_rebalance(token, None)
+        if kind == "ack" and len(args) == 1:
+            s = self.pstate.get(token) or {}
+            if s.pop("alarm", None) is not None:
+                await self._save_pos_state(token)
+                return (f"✅ <b>{html.escape(token)}: будильник остановлен</b>. Добавили маржу — "
+                        f"/list → позиция → «🔁 Перебалансировал»"), _kb([[("💼 К позиции", f"pm|{token}")]])
+            return f"✅ {html.escape(token)}: будильник уже остановлен", None
         if kind == "e" and len(args) == 1:
             return await self.screen_earn(token, st)
         if kind == "d" and len(args) == 1:
@@ -895,12 +1257,22 @@ class EarnTracker:
             return "Кнопка устарела — начните заново: /add ТОКЕН", None
         if kind == "h" and len(args) == 2:
             return await self.screen_hedge(token, earn_ex, st)
-        if kind in ("c", "s") and len(args) == 3:
+        hedge_ex = None
+        if len(args) > 2:
             hedge_ex = None if args[2] == "-" else _canon(args[2], PERP_EXCHANGES)   # "-" — без хеджа
-            if args[2] == "-" or hedge_ex:
-                if kind == "c":
-                    return await self.screen_confirm(token, earn_ex, hedge_ex, st)
-                return await self.do_save(token, earn_ex, hedge_ex, st)
+            if args[2] != "-" and not hedge_ex:
+                return "Кнопка устарела — начните заново: /add ТОКЕН", None
+        nums = [_parse_num(a) for a in args[3:]]
+        if None in nums:
+            return "Кнопка устарела — начните заново: /add ТОКЕН", None
+        if kind == "q" and len(args) == 3:
+            return await self.screen_amount(token, earn_ex, hedge_ex, chat_id)
+        if kind == "l" and len(args) == 4:
+            return await self.screen_margin(token, earn_ex, hedge_ex, nums[0], chat_id)
+        if kind in ("c", "s") and len(args) == 5:
+            if kind == "c":
+                return await self.screen_confirm(token, earn_ex, hedge_ex, st, nums[0], nums[1])
+            return await self.do_save(token, earn_ex, hedge_ex, st, nums[0], nums[1])
         return "Кнопка устарела — начните заново: /add ТОКЕН", None
 
     async def _find_position(self, token: str) -> Optional[Position]:
@@ -914,7 +1286,7 @@ class EarnTracker:
         if not opts:
             return f"{t} нет в гибком Earn на {', '.join(st['exchanges'])}", None
         existing = await self._find_position(token)
-        head = f"{'✏️ Изменение позиции' if existing else '➕ Новая позиция'} <b>{t}</b> · шаг 1 из 2"
+        head = f"{'✏️ Изменение позиции' if existing else '➕ Новая позиция'} <b>{t}</b> · шаг 1 из 4"
         if existing:
             head += f"\nСейчас: Earn {existing.earn_ex}, {('шорт ' + existing.hedge_ex) if existing.hedge_ex else 'без хеджа'}"
         buttons = [(f"{ex} · {_pct(r.apr)}{'*' if r.cap else ''}", f"h|{token}|{ex}") for ex, r in opts]
@@ -928,35 +1300,129 @@ class EarnTracker:
             return f"На {earn_ex} больше нет гибкого Earn по {t}", _kb([[("← Назад", f"e|{token}"), CANCEL_BTN]])
         found = [f for f in await asyncio.gather(*(self._safe_funding(ex, token) for ex in PERP_EXCHANGES)) if f]
         found.sort(key=lambda f: f.apr, reverse=True)       # сверху — где шорт дешевле всего
-        buttons = [(f"{f.exchange} · {f.apr:+.0f}% год.", f"c|{token}|{earn_ex}|{f.exchange}") for f in found]
-        text = (f"<b>{t}</b> · шаг 2 из 2\n💰 Earn: {earn_ex} — {_pct(rate.apr)}\n\n"
+        buttons = [(f"{f.exchange} · {f.apr:+.0f}% год.", f"q|{token}|{earn_ex}|{f.exchange}") for f in found]
+        text = (f"<b>{t}</b> · шаг 2 из 4\n💰 Earn: {earn_ex} — {_pct(rate.apr)}\n\n"
                 f"🩳 <b>На какой бирже открыт шорт-хедж?</b>\n<i>На кнопках — фандинг шорта в годовых</i>")
         if not found:
             text += "\n\nUSDT-перпа ни на одной бирже нет."
-        rows = _rows(buttons, 2) + [[("Без хеджа", f"c|{token}|{earn_ex}|-")], [("← Назад", f"e|{token}"), CANCEL_BTN]]
+        rows = _rows(buttons, 2) + [[("Без хеджа", f"q|{token}|{earn_ex}|-")], [("← Назад", f"e|{token}"), CANCEL_BTN]]
         return text, _kb(rows)
 
-    async def screen_confirm(self, token: str, earn_ex: str, hedge_ex: Optional[str], st: dict) -> Screen:
-        v = await self.view(Position(token, earn_ex, hedge_ex), st)
+    def screen_join(self, lid: str) -> Screen:
+        tokens = self.digest_lists.get(lid)
+        if not tokens:
+            return "Эта сводка устарела. Добавьте позицию командой: /add ТОКЕН", None
+        buttons = [(f"{i}. {t}", f"e|{t}") for i, t in enumerate(tokens, 1)]
+        return "✅ <b>В какую вилку зашли?</b>", _kb(_rows(buttons, 3) + [[CANCEL_BTN]])
+
+    async def screen_amount(self, token: str, earn_ex: str, hedge_ex: Optional[str], chat_id: str) -> Screen:
+        self.awaiting_input[chat_id] = {"step": "amount", "token": token, "earn": earn_ex, "hedge": hedge_ex,
+                                        "at": self.clock()}
+        hedge = hedge_ex or "-"
+        rows = []
+        existing = await self._find_position(token)
+        if existing and existing.amount:
+            rows.append([(f"Как сейчас: {_amount(existing.amount)}", f"l|{token}|{earn_ex}|{hedge}|{_num_s(existing.amount)}")])
+        rows.append([("← Назад", f"h|{token}|{earn_ex}"), CANCEL_BTN])
+        text = (f"<b>{html.escape(token)}</b> · шаг 3 из 4\n💰 Earn: {earn_ex} · 🩳 {('шорт ' + hedge_ex) if hedge_ex else 'без хеджа'}"
+                f"\n\n📦 <b>Сколько токенов?</b> Напишите число в чат, например <code>1500</code>")
+        return text, _kb(rows)
+
+    async def screen_margin(self, token: str, earn_ex: str, hedge_ex: Optional[str], amount: float,
+                            chat_id: str) -> Screen:
+        if not hedge_ex:
+            self.awaiting_input.pop(chat_id, None)
+            return await self.screen_confirm(token, earn_ex, None, self.settings, amount, 0)
+        self.awaiting_input[chat_id] = {"step": "margin", "token": token, "earn": earn_ex, "hedge": hedge_ex,
+                                        "amount": amount, "at": self.clock()}
+        base = f"c|{token}|{earn_ex}|{hedge_ex}|{_num_s(amount)}|"
+        rows = []
+        existing = await self._find_position(token)
+        if existing and existing.margin:
+            rows.append([(f"Как сейчас: {_amount(existing.margin)} USDT", base + _num_s(existing.margin))])
+        rows.append([("Без расчёта ликвидации", base + "0")])
+        rows.append([("← Назад", f"q|{token}|{earn_ex}|{hedge_ex}"), CANCEL_BTN])
+        text = (f"<b>{html.escape(token)}</b> · шаг 4 из 4\n💰 Earn: {earn_ex} · 🩳 шорт {hedge_ex} · 📦 {_amount(amount)} токенов"
+                f"\n\n💵 <b>Сколько USDT маржи держит этот шорт?</b> Напишите число в чат"
+                f"\n<i>Кросс-маржа: баланс фьючерсного счёта, который отведён под шорт. По нему бот считает примерную "
+                f"цену ликвидации и будит повторами при 70% и 85% пути до неё.</i>")
+        return text, _kb(rows)
+
+    async def screen_confirm(self, token: str, earn_ex: str, hedge_ex: Optional[str], st: dict,
+                             amount: float, margin: float) -> Screen:
+        await self.refresh_earn(st)
+        existing = await self._find_position(token)
+        pos = self._new_position(token, earn_ex, hedge_ex, amount, margin, existing)
+        v = await self.view(pos, st)
         back = [("← Изменить", f"e|{token}"), CANCEL_BTN]
         if v.earn is None:
             return f"На {earn_ex} больше нет гибкого Earn по {html.escape(token)}", _kb([back])
         if hedge_ex and v.funding is None:
             return f"Не удалось получить фандинг {hedge_ex} по {html.escape(token)} — попробуйте ещё раз", _kb([back])
+        if pos.entry_price is None and v.price:
+            v.pos.entry_price = v.pos.base_price = v.price
         text = f"<b>Проверьте позицию:</b>\n\n{render_position(v, st)}"
-        return text, _kb([[("✅ Сохранить", f"s|{token}|{earn_ex}|{hedge_ex or '-'}")], back])
+        if hedge_ex and not v.price:
+            text += "\n\n⚠️ Цену перпа получить не удалось — алерты по цене начнутся, когда она появится."
+        save = f"s|{token}|{earn_ex}|{hedge_ex or '-'}|{_num_s(amount)}|{_num_s(margin)}"
+        return text, _kb([[("✅ Сохранить", save)], back])
 
-    async def do_save(self, token: str, earn_ex: str, hedge_ex: Optional[str], st: dict) -> Screen:
+    def _new_position(self, token: str, earn_ex: str, hedge_ex: Optional[str], amount: float, margin: float,
+                      existing: Optional[Position]) -> Position:
+        """Цену входа сохраняем при правке, если шорт на той же бирже (поменяли Earn/количество)."""
+        keep = existing and existing.hedge_ex == hedge_ex and existing.entry_price
+        return Position(token, earn_ex, hedge_ex, None, amount or None, margin or None,
+                        existing.entry_price if keep else None, existing.base_price if keep else None)
+
+    async def do_save(self, token: str, earn_ex: str, hedge_ex: Optional[str], st: dict,
+                      amount: float, margin: float) -> Screen:
         await self.refresh_earn(st)
-        v = await self.view(Position(token, earn_ex, hedge_ex), st)
+        pos = self._new_position(token, earn_ex, hedge_ex, amount, margin, await self._find_position(token))
+        v = await self.view(pos, st)
         if v.earn is None or (hedge_ex and v.funding is None):
             return "Не удалось получить ставки для сохранения — попробуйте ещё раз", _kb([[("← Изменить", f"e|{token}"), CANCEL_BTN]])
-        pos = Position(token, earn_ex, hedge_ex, v.net)
+        if pos.entry_price is None and v.price:
+            pos.entry_price = pos.base_price = v.price
+        pos.entry_net = v.net
         await self.store.save_position(pos, self.clock())
         self._forget(token)
         await self._save_pos_state(token)
-        v.pos = pos
-        return "✅ <b>Позиция сохранена</b>\n\n" + render_position(v, st), None
+        return "✅ <b>Позиция сохранена</b> — слежу за ценой и выгодностью\n\n" + render_position(v, st), None
+
+    async def screen_rebalance(self, token: str, chat_id: str) -> Screen:
+        pos = await self._find_position(token)
+        if not pos or not pos.hedge_ex:
+            return await self.do_rebalance(token, None)
+        self.awaiting_input[chat_id] = {"step": "rb", "token": token, "earn": pos.earn_ex, "hedge": pos.hedge_ex,
+                                        "at": self.clock()}
+        now = f" (сейчас {_amount(pos.margin)})" if pos.margin else ""
+        return (f"🔁 <b>{html.escape(token)}: перебалансировка</b>\n\n💵 Сколько USDT маржи теперь держит шорт{now}? "
+                f"Напишите число в чат.\n<i>База для роста цены перенесётся на текущую цену.</i>"), \
+            _kb([[("Маржа не менялась", f"rbk|{token}")], [("← Назад", f"pm|{token}")]])
+
+    async def do_rebalance(self, token: str, margin: Optional[float]) -> Screen:
+        pos = await self._find_position(token)
+        if not pos:
+            return f"{html.escape(token)} нет в позициях", None
+        if not pos.hedge_ex:
+            return "У позиции без хеджа нет шорта — перебалансировать нечего", _kb([[("← Назад", f"pm|{token}")]])
+        await self.refresh_earn(self.settings)
+        v = await self.view(pos, self.settings)
+        if not v.price:
+            return "Не удалось получить цену — попробуйте ещё раз", _kb([[("← Назад", f"pm|{token}")]])
+        fields = {"base_price": v.price, **({"margin": margin} if margin else {})}
+        await self.store.update_position(token, fields)
+        if margin:
+            v.pos.margin = margin
+        s = self.pstate.setdefault(token, {})
+        for k in ("price_lvl", "liq_lvl"):
+            s.pop(k, None)
+        s["sharp_price"] = v.price          # о пампе, который уже был, второй раз не сообщаем
+        await self._save_pos_state(token)
+        v.pos.base_price = v.price
+        return (f"🔁 <b>База перенесена на {fmt_price(v.price)}</b>" + (f", маржа {_amount(margin)} USDT" if margin else "")
+                + ": рост цены и путь до ликвидации считаю от неё\n\n"
+                + render_position(v, self.settings)), _kb([[("← К позиции", f"pm|{token}")]])
 
     async def screen_pick(self, kind: str, title: str) -> Screen:
         """Выбор позиции кнопками (для /edit и /delete без тикера)."""
@@ -995,7 +1461,10 @@ class EarnTracker:
             return f"{html.escape(token)} нет в позициях", _kb([back])
         await self.refresh_earn(self.settings)
         v = await self.view(pos, self.settings)
-        return render_position(v, self.settings), _kb([[("✏️ Изменить", f"e|{token}"), ("🗑 Удалить", f"d|{token}")], back])
+        rows = [[("✏️ Изменить", f"e|{token}"), ("🗑 Удалить", f"d|{token}")]]
+        if pos.hedge_ex:
+            rows.append([("🔁 Перебалансировал", f"rb|{token}")])
+        return render_position(v, self.settings), _kb(rows + [back])
 
     async def process_update(self, update: dict, started_at: float):
         cb = update.get("callback_query")
@@ -1009,7 +1478,7 @@ class EarnTracker:
         if cb:
             await self.tg.answer(cb["id"])          # убираем «часики» на кнопке сразу
             try:
-                text, kb = await self.handle_callback(cb.get("data") or "")
+                text, kb = await self.handle_callback(cb.get("data") or "", chat_id)
             except Exception as e:
                 logger.exception(f"Earn tracker: ошибка кнопки: {e}")
                 text, kb = "⚠️ Ошибка, попробуйте ещё раз: /add ТОКЕН", None
