@@ -30,7 +30,7 @@
 | `volume_tracker.py` + `volume_bot.py` | Аномальные минутные объёмы; по выбору для каждой пары — серии зелёных свечей и затишье. Пары и проверки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
 | `telegram_tracker.py` + `tracker_bot.py` | User-аккаунты Telegram (Telethon) слушают сообщения от заданных отправителей и пересылают алерт ботом. Аккаунты и отправители — командами бота | ✅ работает |
 | `earn_tracker.py` | Сводки утром и вечером: топ ставок Simple Earn (Binance, Bybit, OKX) по чистой доходности с хеджем (Earn + фандинг). Позиции Earn + шорт-хедж (`/add`, биржи кнопками): алерты по чистой доходности и фандингу | ✅ работает |
-| `support_bot.py` | Бот-помощник: наблюдения по запросу (новые Bybit Token Splash, новые OKX Flash Earn, новые OKX X Launch), постоянные и «до даты», список задач `/tasks`; кнопка «Участвую» → `/my`, даты в Notion, напоминания | ✅ работает |
+| `support_bot.py` | Бот-помощник: наблюдения по запросу (новые Bybit Token Splash, новые OKX Flash Earn, новые OKX X Launch), постоянные и «до даты», список задач `/tasks`; кнопка «Участвую» → `/my`, даты в Notion, напоминания; дни рождения из таблицы Notion → Plans (`birthdays.py`) | ✅ работает |
 | `launchx_okx_trader.py` + `launchx_okx_bot.py` | Набор объёма в кампаниях OKX Boost · X Launch (X Layer): круги «купить → продать» через OKX DEX до цели, со стопами по потерям и времени. Кампании и параметры — кнопками в боте, реальные обмены только с подтверждением | ✅ готов, ждёт ключей |
 | `funding_monitor.py` | Фандинг пробил порог (ниже минусового или выше плюсового) перед расчётом. Токены и настройки — командами бота (`/add`, `/list`, `/settings`) | ✅ работает |
 
@@ -86,6 +86,7 @@ TELEGRAM_TRACKER_BOT_TOKEN=...        TELEGRAM_TRACKER_CHAT_IDS=123...,456...
 EARN_TRACKER_BOT_TOKEN=...            EARN_TRACKER_CHAT_IDS=123...
 SUPPORT_BOT_TOKEN=...                 SUPPORT_BOT_CHAT_IDS=123...
 NOTION_TOKEN=...                      NOTION_PLANS_PAGE_ID=...   # support_bot «Участвую» → страница Plans
+NOTION_BIRTHDAYS_PAGE_ID=...          # страница Notion с таблицей «Дни рождения» (интеграция подключена)
 ANTHROPIC_API_KEY=...                 # (позже) разбор свободных запросов support_bot через Claude
 LAUNCHX_BOT_TOKEN=...                 LAUNCHX_CHAT_IDS=123...
 OKX_DEX_API_KEY=...  OKX_DEX_SECRET_KEY=...  OKX_DEX_PASSPHRASE=...  OKX_DEX_PROJECT_ID=...   # web3.okx.com → Developer Portal
@@ -311,9 +312,19 @@ Notion: внутренняя интеграция (`NOTION_TOKEN`, notion.so/my-
 Свободный текст («следи за …») пока сохраняется в коллекцию `requests`; разбирать его будет Claude, когда в `.env` появится
 `ANTHROPIC_API_KEY` (оплата — баланс API на console.anthropic.com, отдельно от подписки Claude).
 
+**Дни рождения** (`birthdays.py`, раз в 10 минут внутри support_bot). Источник — таблица «Дни рождения» (Имя, Дата, Комментарий)
+на отдельной странице Notion (`NOTION_BIRTHDAYS_PAGE_ID`, к странице подключена интеграция). Таблицы на странице нет — бот создаёт её сам;
+id — `settings` → `birthdays`. Нет переменной — функция выключена.
+- Строка с именем и датой → в Plans → Tasks по дате: `ДД.ММ.ГГ через 2 недели ДР Имя — купить подарок` и `ДД.ММ.ГГ ДР Имя`.
+  На следующий день после ДР — такие же строки на следующий год (старые остаются, отмечаете сами). Прошедшие даты не пишутся
+  (добавили человека за 5 дней — только строка ДР). Год рождения, если неизвестен, — любой.
+- Поменяли имя/дату в таблице — будущие строки в Tasks заменяются. Удалили строку (или стёрли имя/дату) — её будущие строки убираются.
+  «Комментарий» (идеи подарка) бот только хранит в таблице, никуда не пишет. Пустая таблица ничего не удаляет.
+
 **MongoDB** (база `support_bot`): `tasks` (задачи и что уже видели), `promos` (акции: `_id` = `bts:`/`ofe:`/`oxl:` + ключ;
 `status` seen / joined / archived, даты, `accounts` / `draft_accounts`, `notion_blocks` — id строк в Notion, флаги напоминаний),
-`requests`, `settings` (`flags`; `accounts` — списки аккаунтов `Bybit` / `OKX` / `X Launch`, хранятся только в базе).
+`birthdays` (`_id` = id строки таблицы: имя, дата, `cycle` — ДР, на который стоят строки, `blocks`),
+`requests`, `settings` (`flags`; `birthdays` — id таблицы; `accounts` — списки аккаунтов `Bybit` / `OKX` / `X Launch`, хранятся только в базе).
 Стандартные наблюдения создаются по одному разу (флаги `seeded_<тип>` в `settings.flags`): удалённое владельцем не возвращается, новый тип появляется сам.
 
 ### 🚀 LaunchX OKX (кампании OKX Boost · X Launch)
@@ -402,7 +413,7 @@ mainproject/
     ├── src/
     │   ├── main.py          # точка входа
     │   ├── volume_tracker.py, volume_bot.py, telegram_tracker.py, tracker_bot.py, earn_tracker.py, funding_monitor.py
-    │   ├── support_bot.py
+    │   ├── support_bot.py, birthdays.py   # бот-помощник; дни рождения из таблицы Notion → Plans
     │   ├── launchx_okx_trader.py, launchx_okx_bot.py   # OKX X Launch: логика и бот
     │   ├── setup_accounts.py, test_notification.py
     │   └── utils/

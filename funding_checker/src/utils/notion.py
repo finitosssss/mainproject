@@ -61,11 +61,39 @@ class NotionApi:
             body["position"] = {"type": "after_block", "after_block": {"id": after_id}}
         return (await self._call("PATCH", f"/blocks/{parent_id}/children", body)).get("results") or []
 
+    # --- таблицы (database → data source → страницы-строки) ---
+
+    async def create_database(self, parent_page_id: str, title: str, properties: dict) -> Tuple[str, str]:
+        """Встроенная таблица на странице; (database_id, data_source_id)."""
+        data = await self._call("POST", "/databases", {
+            "parent": {"type": "page_id", "page_id": parent_page_id}, "is_inline": True,
+            "title": [{"type": "text", "text": {"content": title}}],
+            "initial_data_source": {"properties": properties}})
+        sources = data.get("data_sources") or []
+        return data["id"], sources[0]["id"] if sources else await self.database_source(data["id"])
+
+    async def database_source(self, database_id: str) -> str:
+        sources = (await self._call("GET", f"/databases/{database_id}")).get("data_sources") or []
+        if not sources:
+            raise NotionError("у таблицы Notion нет data source")
+        return sources[0]["id"]
+
+    async def query(self, data_source_id: str) -> List[dict]:
+        """Все строки таблицы (страницы data source)."""
+        out, cursor = [], None
+        while True:
+            body = {"page_size": 100, **({"start_cursor": cursor} if cursor else {})}
+            data = await self._call("POST", f"/data_sources/{data_source_id}/query", body)
+            out += data.get("results") or []
+            if not data.get("has_more"):
+                return out
+            cursor = data.get("next_cursor")
+
     async def delete(self, block_id: str):
         try:
             await self._call("DELETE", f"/blocks/{block_id}")
         except NotionError as e:
-            if " 404 " in f" {e} " or "archived" in str(e).lower() or "in_trash" in str(e).lower():
+            if is_gone(e):
                 return            # уже удалён руками — это не ошибка
             raise
 
@@ -188,6 +216,12 @@ def section_lines(blocks: List[dict], section: str) -> Tuple[Optional[str], List
     return anchor, body
 
 
+def is_gone(e: Exception) -> bool:
+    """Ошибка Notion «объекта нет / он в корзине» (удалён руками), а не сбой сети."""
+    t = f" {e} ".lower()
+    return " 404 " in t or "object_not_found" in t or "archived" in t or "in_trash" in t or "trash" in t
+
+
 def todo_block(text: str, color: str = "yellow_background") -> dict:
     return {"object": "block", "type": "to_do",
             "to_do": {"rich_text": [{"type": "text", "text": {"content": text[:1900]}}], "checked": False, "color": color}}
@@ -221,9 +255,13 @@ class NotionPlans:
 
     async def add_promo(self, promo: dict, now_ms: Optional[float] = None) -> List[str]:
         """Записывает даты акции; возвращает id созданных блоков (чтобы потом удалить)."""
+        return await self.add_entries(plan_entries(promo, now_ms))
+
+    async def add_entries(self, entries: List[Tuple[str, str]]) -> List[str]:
+        """Строки (раздел, текст) по дате в свои разделы; при ошибке откатывает уже вставленные."""
         created: List[str] = []
         try:
-            for section, text in plan_entries(promo, now_ms):
+            for section, text in entries:
                 blocks = await self.api.children(self.page_id)
                 if section == "tasks_top":           # сразу под заголовком Tasks
                     section, key = "tasks", (0, 0, 0, 0, 0)

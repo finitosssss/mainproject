@@ -37,6 +37,7 @@ from pymongo import MongoClient
 from utils.http import SessionManager
 from utils.logger import setup_logger
 from utils.notion import NotionApi, NotionPlans
+from birthdays import Birthdays
 from utils.telegram import _mask
 from utils.tg_bot import BotApi, kb, rows
 
@@ -49,6 +50,7 @@ MONGO_URI = os.getenv("MONGO_URI")
 DB_NAME = "support_bot"
 NOTION_TOKEN = os.getenv("NOTION_TOKEN", "")                  # внутренняя интеграция владельца
 NOTION_PLANS_PAGE_ID = os.getenv("NOTION_PLANS_PAGE_ID", "")  # страница Plans (интеграция подключена к ней)
+NOTION_BIRTHDAYS_PAGE_ID = os.getenv("NOTION_BIRTHDAYS_PAGE_ID", "")  # страница с таблицей «Дни рождения»
 
 LOOP_SEC = 20
 ERROR_ALERT_STREAK = 3          # подряд неудачных проверок — тихое «источник не отвечает»
@@ -639,6 +641,22 @@ class SupportStore:
     async def save_accounts(self, exchange: str, names: List[str]):
         await asyncio.to_thread(lambda: _db()["settings"].update_one({"_id": "accounts"}, {"$set": {exchange: names}},
                                                                       upsert=True))
+
+    async def get_settings(self, sid: str) -> dict:
+        return await asyncio.to_thread(lambda: _db()["settings"].find_one({"_id": sid})) or {}
+
+    async def set_settings(self, sid: str, fields: dict):
+        await asyncio.to_thread(lambda: _db()["settings"].update_one({"_id": sid}, {"$set": fields}, upsert=True))
+
+    # дни рождения (birthdays.py): _id = id строки таблицы Notion
+    async def list_birthdays(self) -> List[dict]:
+        return await asyncio.to_thread(lambda: list(_db()["birthdays"].find({})))
+
+    async def save_birthday(self, doc: dict):
+        await asyncio.to_thread(lambda: _db()["birthdays"].replace_one({"_id": doc["_id"]}, doc, upsert=True))
+
+    async def delete_birthday(self, uid: str):
+        await asyncio.to_thread(lambda: _db()["birthdays"].delete_one({"_id": uid}))
 
     # промоакции: _id = «префикс:ключ», status seen | joined | archived
     async def upsert_promo(self, pid: str, fields: dict) -> dict:
@@ -1299,9 +1317,10 @@ class SupportBot:
 
 # ---------------------------------------------------------------- запуск
 
-async def engine_loop(engine: SupportEngine):
+async def engine_loop(engine: SupportEngine, birthdays: Optional[Birthdays] = None):
+    steps = [engine.tick, engine.promos.tick] + ([birthdays.tick] if birthdays else [])
     while True:
-        for step in (engine.tick, engine.promos.tick):
+        for step in steps:
             try:
                 await step()
             except asyncio.CancelledError:
@@ -1334,6 +1353,11 @@ async def run_support_bot():
     if not plans:
         logger.warning("Support bot: NOTION_TOKEN / NOTION_PLANS_PAGE_ID не заданы — «Участвую» без записи в Notion")
     engine = SupportEngine(store, send, promos=Promos(store, plans, send))
+    birthdays = None
+    if plans and NOTION_BIRTHDAYS_PAGE_ID:
+        birthdays = Birthdays(store, plans, plans.api, NOTION_BIRTHDAYS_PAGE_ID)
+    else:
+        logger.info("Support bot: NOTION_BIRTHDAYS_PAGE_ID не задан — дни рождения не синхронизируются")
     while True:
         try:
             await engine.seed_defaults()
@@ -1345,7 +1369,7 @@ async def run_support_bot():
     await api.set_commands(BOT_COMMANDS)
     started_at = time.time()
     logger.info("Support bot запущен")
-    await asyncio.gather(engine_loop(engine), api.poll(lambda u: bot.process_update(u, started_at)))
+    await asyncio.gather(engine_loop(engine, birthdays), api.poll(lambda u: bot.process_update(u, started_at)))
 
 
 if __name__ == "__main__":
