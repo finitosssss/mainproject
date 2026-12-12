@@ -83,8 +83,9 @@ SCHEMA: Dict[str, Tuple[str, object]] = {
     "funding_window_min":        ("positions.funding_window_min", 10),
     "funding_rearm_ratio":       ("positions.funding_rearm_ratio", 0.2),
 }
-# Биржи, чей текущий фандинг показывается под каждым токеном в сводке
+# Биржи, чей текущий фандинг показывается под каждым токеном в сводке; на лучшей из них считается хедж
 DIGEST_FUNDING_EXCHANGES = ["Binance", "OKX", "Bybit"]
+DIGEST_FUNDING_CONCURRENCY = 6       # одновременных запросов фандинга при сборе сводки
 
 DEFAULT_SETTINGS = {key: default for key, (_, default) in SCHEMA.items()}
 
@@ -381,6 +382,19 @@ def make_snapshot(rates: Dict[str, Rate]) -> Optional[Snapshot]:
         return None
     ordered = sorted(rates.items(), key=lambda kv: kv[1].apr, reverse=True)
     return Snapshot(rates, ordered[0][0], ordered[0][1].apr, ordered[-1][0], ordered[-1][1].apr)
+
+
+def hedge_net(earn_apr: float, fundings: List[Optional[Funding]]) -> Optional[Tuple[float, Funding]]:
+    """Чистая доходность Earn + хедж (шорт перпа) на бирже с самым выгодным фандингом. Перпа нет нигде — None."""
+    avail = [f for f in fundings if f is not None]
+    if not avail:
+        return None
+    best = max(avail, key=lambda f: f.apr)
+    return earn_apr + best.apr, best
+
+
+def fmt_net(earn_apr: float, net: float, f: Funding) -> str:
+    return f"чистыми {_pct(net)} (Earn {_pct(earn_apr)} {f.apr:+.1f}% фандинг {f.exchange})"
 
 
 @dataclass
@@ -743,13 +757,25 @@ class EarnTracker:
             s = make_snapshot({ex: d[token] for ex, d in self.earn.items() if token in d})
             if s is not None and s.best >= st["min_best_apr"]:
                 rows.append((token, s))
-        rows.sort(key=lambda r: r[1].diff, reverse=True)
-        rows = rows[:max(1, min(50, st["top_n"]))]
-        fundings = await asyncio.gather(*(self._safe_funding(ex, t) for t, _ in rows for ex in DIGEST_FUNDING_EXCHANGES))
         n = len(DIGEST_FUNDING_EXCHANGES)
+        sem = asyncio.Semaphore(DIGEST_FUNDING_CONCURRENCY)
+
+        async def funding(ex: str, token: str) -> Optional[Funding]:
+            async with sem:
+                return await self._safe_funding(ex, token)
+
+        fundings = await asyncio.gather(*(funding(ex, t) for t, _ in rows for ex in DIGEST_FUNDING_EXCHANGES))
+        ranked = []
+        for i, (token, s) in enumerate(rows):
+            fs = fundings[i * n:(i + 1) * n]
+            r = hedge_net(s.best, fs)
+            if r is not None:
+                ranked.append((r[0], token, s, r[1], fs))
+        ranked.sort(key=lambda x: x[0], reverse=True)
+        ranked = ranked[:max(1, min(50, st["top_n"]))]
 
         blocks, tiered = [], False
-        for i, (token, s) in enumerate(rows, 1):
+        for i, (net, token, s, hedge, fs) in enumerate(ranked, 1):
             parts = []
             for ex, rate in sorted(s.rates.items(), key=lambda kv: kv[1].apr, reverse=True):
                 mark = "🟢 " if ex == s.best_ex else "🔴 " if ex == s.worst_ex else ""
@@ -758,18 +784,19 @@ class EarnTracker:
                 parts.append(f"{mark}{ex} {_pct(rate.apr)}{star}")
             fund = "\n".join(
                 f"   {ex}: {fmt_funding(f) if f else 'перпа нет'}"
-                for ex, f in zip(DIGEST_FUNDING_EXCHANGES, fundings[(i - 1) * n:i * n]))
-            blocks.append(f"{i}. <b>{html.escape(token)}</b> — {s.diff:.0f} п.п.\n   {' · '.join(parts)}\n"
+                for ex, f in zip(DIGEST_FUNDING_EXCHANGES, fs))
+            blocks.append(f"{i}. <b>{html.escape(token)}</b> — {fmt_net(s.best, net, hedge)}\n   {' · '.join(parts)}\n"
                           f"   📉 фандинг:\n{fund}")
         if not blocks:
-            blocks.append(f"Нет токенов с лучшей ставкой ≥ {st['min_best_apr']:g}%")
+            blocks.append(f"Нет токенов с лучшей ставкой ≥ {st['min_best_apr']:g}% и перпом на {', '.join(DIGEST_FUNDING_EXCHANGES)}")
         if tiered:
             blocks.append("<i>* ступенчатая ставка — максимум только на первые N токенов</i>")
 
         views = await self.position_views(st)
         if views:
             blocks.append("💼 <b>Ваши позиции</b>\n\n" + "\n\n".join(render_position(v, st) for v in views))
-        header = f"{title}\nТоп-{len(rows)} разниц ставок Earn (гибкие, лучшая ≥ {st['min_best_apr']:g}%)"
+        header = (f"{title}\nТоп-{len(ranked)} по чистой доходности Earn + хедж (гибкие, лучшая ≥ {st['min_best_apr']:g}%;"
+                  f" хедж — лучший фандинг из {', '.join(DIGEST_FUNDING_EXCHANGES)})")
         return chunk_messages(header, blocks)
 
     async def _send_chunks(self, chat_id: Optional[str], texts: List[str]) -> bool:
