@@ -176,7 +176,7 @@ def _fetch_exchanges_config_from_mongo() -> Optional[List[Dict]]:
         logger.error(f"Error fetching configs from Mongo: {e}")
         return None
 
-QUOTES = ("FDUSD", "USDT", "USDC", "USDE", "BUSD", "TUSD", "EUR", "TRY", "BTC", "ETH", "BNB")
+QUOTES = ("FDUSD", "USDT", "USDC", "USDG", "USDE", "BUSD", "TUSD", "EUR", "TRY", "BTC", "ETH", "BNB")
 
 def split_pair(symbol: str) -> Optional[Tuple[str, str]]:
     """BTCUSDT → (BTC, USDT). None — котируемая валюта не распознана."""
