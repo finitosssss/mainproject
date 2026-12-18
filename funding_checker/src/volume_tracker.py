@@ -13,6 +13,7 @@ from utils.logger import setup_logger
 from utils.http import SessionManager
 from utils.exchanges import get_exchange_api, ExchangeAPI
 from utils.telegram import TelegramManager
+from utils import pairs, stables
 
 # Load variables from .env file
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../.env'))
@@ -171,16 +172,24 @@ def _fetch_exchanges_config_from_mongo() -> Optional[List[Dict]]:
         if not _SETTINGS["global_tracking"]:
             return []
         tokens = {normalize_key(d.pop("_id")): d for d in db[TOKENS_COLLECTION].find({})}
+        for key, d in tokens.items():
+            pairs.remember(key.split(":")[0], d.get("base"), d.get("quote"))   # как пару разрезал бот при сохранении
         return build_exchange_configs(tokens)
     except Exception as e:
         logger.error(f"Error fetching configs from Mongo: {e}")
         return None
 
-QUOTES = ("FDUSD", "USDT", "USDC", "USDG", "USDE", "BUSD", "TUSD", "EUR", "TRY", "BTC", "ETH", "BNB")
+# Котировки не в долларах: объём таких пар пересчитывается в $ по курсу (utils/pairs.usd_rate).
+# Долларовые стейблы — в utils/stables.py (общий список проекта + добавленные кнопкой в MongoDB).
+OTHER_QUOTES = ("EUR", "TRY", "BRL", "JPY", "IDR", "BTC", "ETH", "BNB")
 
 def split_pair(symbol: str) -> Optional[Tuple[str, str]]:
-    """BTCUSDT → (BTC, USDT). None — котируемая валюта не распознана."""
-    for quote in sorted(QUOTES, key=len, reverse=True):
+    """BTCUSDT → (BTC, USDT). Сначала — справочник бирж (utils/pairs), потом — по окончанию:
+    известные стейблы и OTHER_QUOTES, длинные первыми (USDT раньше U). None — котировка не распознана."""
+    known = pairs.lookup(symbol)
+    if known:
+        return known
+    for quote in sorted(stables.all_stables() | set(OTHER_QUOTES), key=len, reverse=True):
         if symbol.endswith(quote) and len(symbol) > len(quote):
             return symbol[:-len(quote)], quote
     return None
@@ -260,7 +269,8 @@ def get_token_config_for_exchange(exchange_doc: Dict) -> Dict:
                         "minute_volume": token.get("minute_volume", 0),
                         "volatility": token.get("volatility", 0.0),
                         "volume_enabled": token.get("volume_enabled", True),
-                        "enabled": enabled
+                        "enabled": enabled,
+                        "quote": (split_pair(token.get("symbol") or "") or (None, None))[1],
                     }
                     
                     if "green_candles" in token:
@@ -485,7 +495,7 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
                             if l and h and l > 0: 
                                 volatility = (h - l) / l
                             if v is not None and cl is not None:
-                                min_vol = v * cl
+                                min_vol = v * cl          # в валюте котировки; не доллар — пересчёт ниже
                             break
                     
                     logger.debug(f"[{api.exchange_name.upper()}] {symbol} candle TS found: {cand_ts}")
@@ -495,6 +505,13 @@ async def check_volume_rest_for_exchange(exchange_doc: Dict):
   
                     if not cfg.get("volume_enabled", True):
                         continue
+                    quote = cfg.get("quote")
+                    if quote and not stables.is_stable(quote):
+                        rate = await pairs.usd_rate(quote)
+                        if rate is None:
+                            logger.warning(f"[{api.exchange_name.upper()}] {symbol}: нет курса {quote} к $, объём не проверен")
+                            continue
+                        min_vol *= rate
                     if (min_vol > cfg["minute_volume"]) and (volatility is not None and volatility <= cfg["volatility"]):
                         # Антиспам: по паре на бирже — не чаще раза в anomaly_cooldown_min минут (1 = каждую минуту)
                         cooldown_key = f"{api.exchange_name}_{market}_anomaly_{symbol}"

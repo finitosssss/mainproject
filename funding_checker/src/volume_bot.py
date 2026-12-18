@@ -25,7 +25,8 @@ from utils.telegram import _mask
 from utils.tg_bot import BotApi, kb, rows, force_reply
 from volume_tracker import (TOKEN, DB_NAME, COLLECTION_NAME, TOKENS_COLLECTION, SETTINGS_ID, parse_settings,
                             split_pair, format_symbol_for_exchange, _get_mongo_client, MARKETS, market_category,
-                            normalize_key)
+                            normalize_key, OTHER_QUOTES)
+from utils import pairs, stables
 
 logger = setup_logger("volume_bot")
 
@@ -76,6 +77,7 @@ CMD_ALIASES = {
     "list": "list", "список": "list",
     "check": "check", "проверить": "check", "сейчас": "check",
     "settings": "settings", "настройки": "settings",
+    "stables": "stables", "стейблы": "stables",
     "help": "help", "start": "help", "помощь": "help",
 }
 BOT_COMMANDS = [
@@ -85,16 +87,18 @@ BOT_COMMANDS = [
     {"command": "list", "description": "Пары, их проверки, пауза"},
     {"command": "check", "description": "Объём и волатильность последней минуты: /check BTCUSDT"},
     {"command": "settings", "description": "Общие настройки бота"},
+    {"command": "stables", "description": "Долларовые стейблы (объём 1:1 в $)"},
     {"command": "help", "description": "Справка"},
 ]
 USAGE = (
     "<b>Команды</b>\n"
-    "/add ПАРА — следить за парой (только полная пара: <code>BTCUSDT</code>, <code>BTCUSDC</code>), затем выбрать 📈 спот или 📊 фьючерс\n"
+    "/add ПАРА — следить за парой (полная пара с любой котировкой: <code>BTCUSDT</code>, <code>BTCUSDG</code>, <code>ETHFDUSD</code>), затем выбрать 📈 спот или 📊 фьючерс\n"
     "/edit — изменить биржи и проверки\n"
     "/delete — перестать следить\n"
     "/list — пары, проверки, ⏸ пауза\n"
     "/check ПАРА — объём и волатильность последней минуты на биржах\n"
-    "/settings — вкл/выкл бота, пауза между алертами объёма, лимит пар на биржу\n\n"
+    "/settings — вкл/выкл бота, пауза между алертами объёма, лимит пар на биржу\n"
+    "/stables — долларовые стейблы: объём пар с ними считается 1:1 в $, с остальными котировками — по курсу\n\n"
     "Проверки в карточке пары:\n"
     "🚨 объём за минуту больше $X при волатильности свечи не выше Y%\n"
     "🟢 N зелёных минуток подряд, каждая с волатильностью не выше Z%\n"
@@ -171,7 +175,10 @@ class VolumeStore:
 
     async def load_tokens(self) -> Dict[str, dict]:
         docs = await asyncio.to_thread(lambda: list(self._db()[TOKENS_COLLECTION].find({})))
-        return {normalize_key(d.pop("_id")): d for d in docs}
+        out = {normalize_key(d.pop("_id")): d for d in docs}
+        for key, d in out.items():
+            pairs.remember(key.split(":")[0], d.get("base"), d.get("quote"))
+        return out
 
     async def get_token(self, pair: str) -> Optional[dict]:
         return await asyncio.to_thread(lambda: self._db()[TOKENS_COLLECTION].find_one({"_id": pair}))
@@ -246,8 +253,9 @@ class Draft:
         return self.symbols.get(exchange) or format_symbol_for_exchange(self.pair, exchange, self.market)
 
     def to_doc(self) -> dict:
-        return {"market": self.market, "exchanges": list(self.exchanges), "symbols": dict(self.symbols),
-                "paused": self.paused, **deepcopy(self.checks)}
+        base, quote = split_pair(self.pair) or (None, None)
+        return {"market": self.market, "base": base, "quote": quote, "exchanges": list(self.exchanges),
+                "symbols": dict(self.symbols), "paused": self.paused, **deepcopy(self.checks)}
 
     @classmethod
     def from_doc(cls, key: str, doc: dict) -> "Draft":
@@ -272,6 +280,7 @@ class VolumeBot:
         self.awaiting: Dict[str, Tuple[tuple, float]] = {}
         self._ids = itertools.count(1)
         self._avail: Dict[str, Tuple[float, List[str]]] = {}
+        self.not_stable: Set[str] = set()      # котировки, про которые ответили «не стейбл» (до перезапуска)
 
     # --- данные
     async def available(self, pair: str, market: str = "spot") -> List[str]:
@@ -317,6 +326,9 @@ class VolumeBot:
                    if g.get("enabled") else "🟢 Свечи — выкл")
         quiet_s = (f"📉 Затишье — вкл: 3 свечи подряд ≤ {pct(q['max_volatility'])}"
                    if q.get("enabled") else "📉 Затишье — выкл")
+        quote = (split_pair(d.pair) or (None, None))[1]
+        if quote and not stables.is_stable(quote):
+            vol_s += f"\n💱 Котировка {html.escape(quote)} — не доллар: объём пересчитывается в $ по курсу"
         lines = [title, "", "<b>Основное</b>", f"🏦 Биржи: {ex_list}", vol_s,
                  "", "<b>Отдельные проверки</b>", green_s, quiet_s]
         if not any(x.get("enabled") for x in (v, g, q)):
@@ -385,7 +397,15 @@ class VolumeBot:
         return text, kb([toggle] + rows(b2, 3) + [[("✏️ Своя волат.", f"in|{did}|quiet.max_volatility")], back])
 
     async def market_choice(self, pair: str) -> Screen:
-        """Первый шаг /add: какой рынок отслеживать."""
+        """Первый шаг /add: какой рынок отслеживать. Перед ним — вопрос, если котировка похожа на новый стейбл."""
+        quote = (split_pair(pair) or (None, None))[1]
+        if quote and not stables.is_stable(quote) and quote not in OTHER_QUOTES and quote not in self.not_stable:
+            price = await pairs.quote_price(quote)
+            if stables.looks_pegged(price):
+                return (f"🪙 <b>{html.escape(quote)}</b> похож на долларовый стейбл: курс {price:.4f} к USDT.\n"
+                        f"Считать его стейблом? Тогда объём пар с ним считается 1:1 в $, и его как стейбл учитывают "
+                        f"все боты (Earn без хеджа, Notion). Иначе объём пересчитывается в $ по курсу.",
+                        kb([[("✅ Да, это стейбл", f"sb|{pair}|Y"), ("Нет", f"sb|{pair}|N")], [CANCEL]]))
         have = [m for m in MARKETS if await self.store.get_token(make_key(pair, m))]
         note = ("\n<i>Уже отслеживается: " + ", ".join(MARKET_SHORT[m] for m in have) + " — откроется изменение.</i>") if have else ""
         return (f"➕ <b>{html.escape(pair)}</b> — какой рынок отслеживать?{note}\n"
@@ -467,18 +487,31 @@ class VolumeBot:
                 continue
             any_targets = True
             results = await asyncio.gather(*(self.minute_fetch(ex, sym, market) for ex, sym in targets))
+            rate = await pairs.usd_rate((split_pair(pair) or (None, None))[1])
             for (ex, sym), r in zip(targets, results):
                 if r is None:
                     lines.append(f"   {ex} ({html.escape(sym)}): нет данных")
                 else:
                     vol, volat, ts = r
                     t = datetime.fromtimestamp(ts / 1000, timezone.utc).strftime("%H:%M UTC")
-                    lines.append(f"   {ex} ({html.escape(sym)}), {t}: объём {usd(vol)} · волатильность {volat * 100:.3f}%")
+                    vol_s = usd(vol * rate) if rate else "нет курса котировки к $"
+                    lines.append(f"   {ex} ({html.escape(sym)}), {t}: объём {vol_s} · волатильность {volat * 100:.3f}%")
             if doc:
                 lines.append(f"   Пороги: {checks_line(doc)}")
         if not any_targets:
             return f"<b>{html.escape(pair)}</b> нет ни на споте, ни на фьючерсах ни одной биржи", None
         return "\n".join(lines), None if tracked_all else kb([[(f"➕ Следить за {pair}", f"ad|{pair}")]])
+
+    def screen_stables(self) -> Screen:
+        added = sorted(stables.added())
+        text = ("🪙 <b>Долларовые стейблы</b>\nОбъём пар с ними считается 1:1 в $; Earn по ним — без хеджа; "
+                "награды в них не пишутся в Notion Hash.\n\n"
+                f"Базовые: {', '.join(stables.DEFAULT_STABLES)}\n"
+                f"Добавлены кнопкой: {', '.join(added) if added else 'нет'}\n\n"
+                "<i>Новый стейбл добавляется сам: при /add пары с незнакомой котировкой с курсом ≈ $1 бот спросит, "
+                "считать ли её стейблом.</i>")
+        buttons = [(f"🗑 {sym}", f"sr|{sym}") for sym in added]
+        return text, kb(rows(buttons, 3)) if buttons else None
 
     async def screen_settings(self) -> Screen:
         s = await self.store.load_settings()
@@ -562,17 +595,17 @@ class VolumeBot:
         cmd = CMD_ALIASES.get(parts[0].lstrip("/").split("@")[0].lower())
         waiting = self.awaiting.pop(chat_id, None)
         if cmd is None and waiting and self.clock() - waiting[1] < AWAIT_SEC:
-            if waiting[0][0] == "pair" and not self._pair_ok(parts[0]):
+            if waiting[0][0] == "pair" and not await self._pair_known(parts[0]):
                 return [self._pair_error(parts[0])]
             return [await self.handle_input(waiting[0], text, chat_id)]
         arg = parts[1].upper().lstrip("$") if len(parts) > 1 else ""
-        if cmd in ("add", "edit", "delete", "check") and arg and not self._pair_ok(arg):
+        if cmd in ("add", "edit", "delete", "check") and arg and not await self._pair_known(arg):
             return [self._pair_error(arg)]
         if cmd == "add":
             if arg:
                 return [await self.market_choice(arg)]
             self.awaiting[chat_id] = (("pair",), self.clock())
-            return [("➕ За какой парой следить? Полная пара, например <code>BTCUSDT</code> или <code>BTCUSDC</code>",
+            return [("➕ За какой парой следить? Полная пара, например <code>BTCUSDT</code>, <code>BTCUSDC</code> или <code>BTCUSDG</code>",
                      force_reply("BTCUSDT"))]
         if cmd in ("edit", "delete"):
             kind, title = ("ed", "✏️ Какую пару изменить?") if cmd == "edit" else ("dl", "🗑 Какую пару убрать?")
@@ -592,16 +625,22 @@ class VolumeBot:
             return [await self.screen_check(arg) if arg else ("Укажите пару: <code>/check BTCUSDT</code>", None)]
         if cmd == "settings":
             return [await self.screen_settings()]
+        if cmd == "stables":
+            return [self.screen_stables()]
         return [(USAGE, None)]
 
     @staticmethod
-    def _pair_ok(text: str) -> bool:
+    async def _pair_known(text: str) -> bool:
+        """Пара разрезается на монету и котировку: по справочнику бирж или по известным котировкам."""
         t = text.upper().lstrip("$")
-        return bool(PAIR_RE.fullmatch(t) and split_pair(t))
+        if not PAIR_RE.fullmatch(t):
+            return False
+        return bool(await pairs.resolve(t) or split_pair(t))
 
     @staticmethod
     def _pair_error(text: str) -> Screen:
-        return (f"Нужна полная пара: базовая монета + котировка, например <code>BTCUSDT</code> или <code>BTCUSDC</code> "
+        return (f"Нужна полная пара: базовая монета + котировка, например <code>BTCUSDT</code> или <code>BTCUSDG</code>. "
+                f"Такой пары нет на Binance, Bybit и OKX "
                 f"(получено: <code>{html.escape(text[:30])}</code>)", None)
 
     # --- кнопки
@@ -667,11 +706,25 @@ class VolumeBot:
         if kind == "L":
             return await self.screen_list()
         if kind == "ad":
-            return await self.market_choice(arg) if self._pair_ok(arg) else (STALE, None)
+            return await self.market_choice(arg) if await self._pair_known(arg) else (STALE, None)
         if kind == "mk":
-            if not self._pair_ok(arg) or len(args) != 2 or args[1] not in MARKETS:
+            if not await self._pair_known(arg) or len(args) != 2 or args[1] not in MARKETS:
                 return STALE, None
             return await self.start_draft(arg, args[1])
+        if kind == "sb":
+            if not await self._pair_known(arg) or len(args) != 2 or args[1] not in ("Y", "N"):
+                return STALE, None
+            quote = (split_pair(arg) or (None, None))[1]
+            if not quote:
+                return STALE, None
+            if args[1] == "N":
+                self.not_stable.add(quote)
+            elif not await asyncio.to_thread(stables.add_stable, quote):
+                return "Не получилось сохранить стейбл в базе — попробуйте ещё раз", None
+            return await self.market_choice(arg)
+        if kind == "sr" and args:
+            await asyncio.to_thread(stables.remove_stable, arg)
+            return self.screen_stables()
         if kind in ("ed", "dl", "DL", "ps", "pm"):
             if not split_key(arg):
                 return STALE, None

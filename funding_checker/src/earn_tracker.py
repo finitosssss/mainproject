@@ -42,6 +42,7 @@ from utils.http import SessionManager
 from utils.telegram import TelegramManager, _mask
 from utils.funding import PERP_EXCHANGES, Funding, fetch_funding
 from utils import perp_market
+from utils.stables import is_stable
 from utils.tg_bot import BotApi, kb as _kb, rows as _rows, force_reply
 from utils.logger import setup_logger
 
@@ -860,8 +861,8 @@ class EarnTracker:
         Новое состояние должно продержаться net_confirm_min минут. Ухудшение — со звуком, улучшение — тихо
         и только с запасом net_rearm_pp. Одно и то же состояние — не чаще раза в net_cooldown_h часов."""
         net, token = v.net, v.pos.token
-        if net is None:
-            return                      # нет данных — не делаем выводов
+        if net is None or is_stable(token):
+            return                      # нет данных — не делаем выводов; стейбл без хеджа — не вилка
         s = self.pstate.setdefault(token, {})
         cur = s.get("net_state", 0)
         raw = net_state(net, st)
@@ -1072,9 +1073,10 @@ class EarnTracker:
             async with sem:
                 return await self._safe_funding(ex, token)
 
-        fundings = await asyncio.gather(*(funding(ex, t) for t, _ in rows for ex in DIGEST_FUNDING_EXCHANGES))
-        ranked = []
-        for i, (token, s) in enumerate(rows):
+        hedged = [(t, s) for t, s in rows if not is_stable(t)]       # стейблы не хеджируют: чистыми = ставка Earn
+        fundings = await asyncio.gather(*(funding(ex, t) for t, _ in hedged for ex in DIGEST_FUNDING_EXCHANGES))
+        ranked = [(s.best, token, s, None, []) for token, s in rows if is_stable(token)]
+        for i, (token, s) in enumerate(hedged):
             fs = fundings[i * n:(i + 1) * n]
             r = hedge_net(s.best, fs)
             if r is not None:
@@ -1091,6 +1093,10 @@ class EarnTracker:
                 star = "*" if rate.cap else ""
                 tiered |= bool(rate.cap)
                 parts.append(f"{mark}{ex} {_pct(rate.apr)}{star}")
+            if hedge is None:          # стейбл
+                blocks.append(f"{i}. <b>{html.escape(token)}</b> — чистыми {_pct(net)} (стейбл, без хеджа)\n"
+                              f"   {' · '.join(parts)}")
+                continue
             fund = "\n".join(
                 f"   {ex}: {fmt_funding(f) if f else 'перпа нет'}"
                 for ex, f in zip(DIGEST_FUNDING_EXCHANGES, fs))
@@ -1105,7 +1111,7 @@ class EarnTracker:
         if views:
             blocks.append("💼 <b>Ваши позиции</b>\n\n" + "\n\n".join(render_position(v, st) for v in views))
         header = (f"{title}\nТоп-{len(ranked)} по чистой доходности Earn + хедж (гибкие, лучшая ≥ {st['min_best_apr']:g}%;"
-                  f" хедж — лучший фандинг из {', '.join(DIGEST_FUNDING_EXCHANGES)})")
+                  f" хедж — лучший фандинг из {', '.join(DIGEST_FUNDING_EXCHANGES)}; стейблы — без хеджа)")
         return chunk_messages(header, blocks)
 
     async def _remember_digest(self) -> Optional[dict]:
@@ -1289,7 +1295,8 @@ class EarnTracker:
         head = f"{'✏️ Изменение позиции' if existing else '➕ Новая позиция'} <b>{t}</b> · шаг 1 из 4"
         if existing:
             head += f"\nСейчас: Earn {existing.earn_ex}, {('шорт ' + existing.hedge_ex) if existing.hedge_ex else 'без хеджа'}"
-        buttons = [(f"{ex} · {_pct(r.apr)}{'*' if r.cap else ''}", f"h|{token}|{ex}") for ex, r in opts]
+        nxt = (lambda ex: f"q|{token}|{ex}|-") if is_stable(token) else (lambda ex: f"h|{token}|{ex}")   # стейбл — без хеджа
+        buttons = [(f"{ex} · {_pct(r.apr)}{'*' if r.cap else ''}", nxt(ex)) for ex, r in opts]
         note = "\n<i>* ступенчатая ставка — максимум только на первые N токенов</i>" if any(r.cap for _, r in opts) else ""
         return head + "\n\n💰 <b>На какой бирже Earn?</b>" + note, _kb(_rows(buttons, 3) + [[CANCEL_BTN]])
 
@@ -1323,7 +1330,7 @@ class EarnTracker:
         existing = await self._find_position(token)
         if existing and existing.amount:
             rows.append([(f"Как сейчас: {_amount(existing.amount)}", f"l|{token}|{earn_ex}|{hedge}|{_num_s(existing.amount)}")])
-        rows.append([("← Назад", f"h|{token}|{earn_ex}"), CANCEL_BTN])
+        rows.append([("← Назад", f"e|{token}" if is_stable(token) else f"h|{token}|{earn_ex}"), CANCEL_BTN])
         text = (f"<b>{html.escape(token)}</b> · шаг 3 из 4\n💰 Earn: {earn_ex} · 🩳 {('шорт ' + hedge_ex) if hedge_ex else 'без хеджа'}"
                 f"\n\n📦 <b>Сколько токенов?</b> Напишите число в чат, например <code>1500</code>")
         return text, _kb(rows)

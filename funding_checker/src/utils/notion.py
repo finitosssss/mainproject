@@ -12,6 +12,7 @@ from typing import List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from utils.http import SessionManager
+from utils.stables import is_stable
 
 logger = logging.getLogger(__name__)
 
@@ -176,13 +177,11 @@ def plan_entries(promo: dict, now_ms: Optional[float] = None) -> List[Tuple[str,
     return out
 
 
-STABLES = {"USDT", "USDC"}      # награду в них хеджировать не нужно — в Hash не пишем
-
-
 def hash_entries(promo: dict) -> List[str]:
-    """Раздел Hash: «NXPC Bybit Hash 0/0 не финал» — по строке на каждый токен награды, кроме USDT/USDC."""
+    """Раздел Hash: «NXPC Bybit Hash 0/0 не финал» — по строке на каждый токен награды, кроме долларовых стейблов
+    (utils/stables: награду в них хеджировать не нужно)."""
     ex = promo.get("hash_exchange")
-    tokens = [t for t in promo.get("reward_tokens") or [] if t and t.upper() not in STABLES]
+    tokens = [t for t in promo.get("reward_tokens") or [] if t and not is_stable(t)]
     return [f"{t} {ex} Hash 0/0 не финал" for t in dict.fromkeys(tokens)] if ex else []
 
 
