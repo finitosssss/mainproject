@@ -25,8 +25,9 @@ from utils.telegram import _mask
 from utils.tg_bot import BotApi, kb, rows, force_reply
 from volume_tracker import (TOKEN, DB_NAME, COLLECTION_NAME, TOKENS_COLLECTION, SETTINGS_ID, parse_settings,
                             split_pair, format_symbol_for_exchange, _get_mongo_client, MARKETS, market_category,
-                            normalize_key, OTHER_QUOTES)
+                            normalize_key, OTHER_QUOTES, CHAT_IDS as ALERT_CHAT_IDS)
 from utils import pairs, stables
+import price_alerts as pa
 
 logger = setup_logger("volume_bot")
 
@@ -78,9 +79,12 @@ CMD_ALIASES = {
     "check": "check", "проверить": "check", "сейчас": "check",
     "settings": "settings", "настройки": "settings",
     "stables": "stables", "стейблы": "stables",
+    "price": "price", "цена": "price", "prices": "prices", "цены": "prices", "алерты": "prices",
     "help": "help", "start": "help", "помощь": "help",
 }
 BOT_COMMANDS = [
+    {"command": "price", "description": "Алерт по цене: /price BTCUSDT → рынок → биржа → цена"},
+    {"command": "prices", "description": "Ценовые алерты: список, повтор, удаление"},
     {"command": "add", "description": "Следить за парой: /add BTCUSDT"},
     {"command": "edit", "description": "Изменить биржи и проверки пары"},
     {"command": "delete", "description": "Перестать следить за парой"},
@@ -98,7 +102,9 @@ USAGE = (
     "/list — пары, проверки, ⏸ пауза\n"
     "/check ПАРА — объём и волатильность последней минуты на биржах\n"
     "/settings — вкл/выкл бота, пауза между алертами объёма, лимит пар на биржу\n"
-    "/stables — долларовые стейблы: объём пар с ними считается 1:1 в $, с остальными котировками — по курсу\n\n"
+    "/stables — долларовые стейблы: объём пар с ними считается 1:1 в $, с остальными котировками — по курсу\n"
+    "/price ПАРА — 🎯 алерт, когда цена на бирже дойдёт до уровня (касание, один раз; «🔁» — поставить снова)\n"
+    "/prices — ценовые алерты: список, повтор, удаление\n\n"
     "Проверки в карточке пары:\n"
     "🚨 объём за минуту больше $X при волатильности свечи не выше Y%\n"
     "🟢 N зелёных минуток подряд, каждая с волатильностью не выше Z%\n"
@@ -269,7 +275,9 @@ class Draft:
 
 class VolumeBot:
     def __init__(self, api, store, admins: Set[str], candles_check: Callable[[str, str], Awaitable[bool]] = has_candles,
-                 minute_fetch=last_minute, clock: Callable[[], float] = time.time):
+                 minute_fetch=last_minute, clock: Callable[[], float] = time.time,
+                 prices: Optional["pa.PriceAlertStore"] = None, price_fetch=pa.current_price,
+                 point_fetch=pa.current_point):
         self.api = api
         self.store = store
         self.admins = {str(a) for a in admins}
@@ -281,6 +289,10 @@ class VolumeBot:
         self._ids = itertools.count(1)
         self._avail: Dict[str, Tuple[float, List[str]]] = {}
         self.not_stable: Set[str] = set()      # котировки, про которые ответили «не стейбл» (до перезапуска)
+        self.prices = prices if prices is not None else pa.PriceAlertStore()
+        self.price_fetch = price_fetch
+        self.point_fetch = point_fetch        # (цена, минута по времени биржи) — момент постановки алерта
+        self.price_drafts: Dict[str, Tuple[dict, float]] = {}
 
     # --- данные
     async def available(self, pair: str, market: str = "spot") -> List[str]:
@@ -502,6 +514,87 @@ class VolumeBot:
             return f"<b>{html.escape(pair)}</b> нет ни на споте, ни на фьючерсах ни одной биржи", None
         return "\n".join(lines), None if tracked_all else kb([[(f"➕ Следить за {pair}", f"ad|{pair}")]])
 
+    # --- 🎯 ценовые алерты
+    def price_market(self, pair: str) -> Screen:
+        p = html.escape(pair)
+        return (f"🎯 <b>{p}</b> — алерт по цене. Какой рынок?",
+                kb([[("📈 Спот", f"Pm|{pair}|spot"), ("📊 Фьючерс", f"Pm|{pair}|futures")], [CANCEL]]))
+
+    async def price_exchanges(self, pair: str, market: str) -> Screen:
+        avail = await self.available(pair, market)
+        found = await asyncio.gather(*(self.price_fetch(ex, pair, market) for ex in avail))
+        buttons = [(f"{ex} · {pa.fmt_price(px)}", f"Pe|{pair}|{market}|{EXCHANGES.index(ex)}")
+                   for ex, px in zip(avail, found) if px]
+        title = f"🎯 <b>{html.escape(pair)}</b> · {MARKET_LABEL[market]}"
+        if not buttons:
+            return (f"{title}\nНет ни на одной бирже ({', '.join(PICK_EXCHANGES)}): {MARKET_WHAT[market]}",
+                    kb([[("← Назад", f"Pa|{pair}"), CANCEL]]))
+        return (f"{title} — на какой бирже следить?\n<i>На кнопках — текущая цена</i>",
+                kb(rows(buttons, 3) + [[("← Назад", f"Pa|{pair}"), CANCEL]]))
+
+    def price_confirm(self, pair: str, market: str, ex: str, target: float, cur: float) -> Screen:
+        if abs(target - cur) / cur < 1e-9:
+            return f"Цена уже {pa.fmt_price(cur)} — укажите другой уровень: /price {html.escape(pair)}", None
+        did = format(next(self._ids), "x")
+        self.price_drafts[did] = ({"pair": pair, "market": market, "exchange": ex, "target": target, "cur": cur},
+                                  self.clock())
+        way = "поднимется" if target > cur else "опустится"
+        text = (f"🎯 <b>{html.escape(pair)}</b> · {MARKET_SHORT[market]} · {ex}: сообщу, когда цена {way} до "
+                f"<b>{pa.fmt_price(target)}</b> (сейчас {pa.fmt_price(cur)}, {(target / cur - 1) * 100:+.2f}%)\n"
+                f"<i>Срабатывает один раз при касании (тень минутной свечи), проверка раз в {pa.CHECK_SEC} с.</i>")
+        return text, kb([[("✅ Сохранить", f"Ps|{did}"), CANCEL]])
+
+    async def price_save(self, did: str) -> Screen:
+        item = self.price_drafts.pop(did, None)
+        if not item or self.clock() - item[1] > DRAFT_TTL_SEC:
+            return "Кнопка устарела — начните заново: /price ПАРА", None
+        d = item[0]
+        point = await self.point_fetch(d["exchange"], d["pair"], d["market"])
+        if not point:
+            self.price_drafts[did] = item
+            return f"Не получил цену с {d['exchange']} — нажмите «Сохранить» ещё раз", kb([[("✅ Сохранить", f"Ps|{did}"), CANCEL]])
+        doc = pa.new_alert(d["pair"], d["market"], d["exchange"], d["target"], d["cur"], point[1])
+        await self.prices.insert(doc)
+        return f"✅ Алерт сохранён: {pa.describe(doc)}\nВсе ценовые алерты: /prices", None
+
+    async def screen_prices(self) -> Screen:
+        docs = await self.prices.list_all()
+        new = [("➕ Новый алерт", "Pn")]
+        if not docs:
+            return "🎯 Ценовых алертов нет. Добавить: <code>/price BTCUSDT</code>", kb([new])
+        lines, buttons = ["🎯 <b>Ценовые алерты</b>", ""], []
+        for d in docs:
+            short = f"{d['pair']} {pa.fmt_price(d['target'])}"
+            if d.get("active"):
+                lines.append(f"🟢 {pa.describe(d)}")
+                buttons.append([(f"🗑 {short}", f"Pd|{d['_id']}")])
+            else:
+                when = d.get("triggered_at")
+                when_s = when.strftime("%d.%m %H:%M UTC") if isinstance(when, datetime) else "—"
+                lines.append(f"✅ {pa.describe(d)} — сработал {when_s}")
+                buttons.append([(f"🔁 {short}", f"Pr|{d['_id']}"), (f"🗑 {short}", f"Pd|{d['_id']}")])
+        return "\n".join(lines), kb(buttons + [new])
+
+    async def price_rearm(self, aid: str) -> Screen:
+        doc = await self.prices.get(aid)
+        if not doc:
+            return "Этот алерт уже удалён. Новый: /price ПАРА", None
+        point = await self.point_fetch(doc["exchange"], doc["pair"], doc["market"])
+        if not point:
+            return f"Не получил цену с {doc['exchange']} — попробуйте ещё раз", kb(pa.alert_kb(aid))
+        cur = point[0]
+        changes = pa.rearm_changes(doc, cur, point[1])
+        await self.prices.update(aid, changes)
+        doc.update(changes)
+        return (f"🔁 Снова слежу: {pa.describe(doc)} (сейчас {pa.fmt_price(cur)})",
+                kb([[("🗑 Удалить", f"Pd|{aid}")]]))
+
+    async def price_delete(self, aid: str) -> Screen:
+        doc = await self.prices.get(aid)
+        if not doc or not await self.prices.delete(aid):
+            return "Этот алерт уже удалён", None
+        return f"🗑 Алерт удалён: {pa.describe(doc)}", None
+
     def screen_stables(self) -> Screen:
         added = sorted(stables.added())
         text = ("🪙 <b>Долларовые стейблы</b>\nОбъём пар с ними считается 1:1 в $; Earn по ним — без хеджа; "
@@ -561,6 +654,16 @@ class VolumeBot:
         kind = what[0]
         if kind == "pair":
             return await self.market_choice(text.strip().upper().lstrip("$"))
+        if kind == "ppair":
+            return self.price_market(text.strip().upper().lstrip("$"))
+        if kind == "pprice":
+            _, pair, market, ex, cur = what
+            target = pa.parse_target(text, cur)
+            if target is None:
+                self.awaiting[chat_id] = (what, self.clock())
+                return ("Не понял цену. Напишите число, например <code>45000</code> или <code>0.1234</code>, "
+                        "либо процент от текущей: <code>+5%</code>, <code>-3%</code>", force_reply(pa.fmt_price(cur)))
+            return self.price_confirm(pair, market, ex, target, cur)
         did = what[1]
         d = self._draft(did)
         if not d:
@@ -595,11 +698,11 @@ class VolumeBot:
         cmd = CMD_ALIASES.get(parts[0].lstrip("/").split("@")[0].lower())
         waiting = self.awaiting.pop(chat_id, None)
         if cmd is None and waiting and self.clock() - waiting[1] < AWAIT_SEC:
-            if waiting[0][0] == "pair" and not await self._pair_known(parts[0]):
+            if waiting[0][0] in ("pair", "ppair") and not await self._pair_known(parts[0]):
                 return [self._pair_error(parts[0])]
             return [await self.handle_input(waiting[0], text, chat_id)]
         arg = parts[1].upper().lstrip("$") if len(parts) > 1 else ""
-        if cmd in ("add", "edit", "delete", "check") and arg and not await self._pair_known(arg):
+        if cmd in ("add", "edit", "delete", "check", "price") and arg and not await self._pair_known(arg):
             return [self._pair_error(arg)]
         if cmd == "add":
             if arg:
@@ -627,6 +730,13 @@ class VolumeBot:
             return [await self.screen_settings()]
         if cmd == "stables":
             return [self.screen_stables()]
+        if cmd == "price":
+            if arg:
+                return [self.price_market(arg)]
+            self.awaiting[chat_id] = (("ppair",), self.clock())
+            return [("🎯 По какой паре алерт? Полная пара, например <code>BTCUSDT</code>", force_reply("BTCUSDT"))]
+        if cmd == "prices":
+            return [await self.screen_prices()]
         return [(USAGE, None)]
 
     @staticmethod
@@ -722,6 +832,38 @@ class VolumeBot:
             elif not await asyncio.to_thread(stables.add_stable, quote):
                 return "Не получилось сохранить стейбл в базе — попробуйте ещё раз", None
             return await self.market_choice(arg)
+        if kind == "Pa":
+            return self.price_market(arg) if await self._pair_known(arg) else (STALE, None)
+        if kind == "Pm":
+            if len(args) != 2 or args[1] not in MARKETS or not await self._pair_known(arg):
+                return STALE, None
+            return await self.price_exchanges(arg, args[1])
+        if kind == "Pe":
+            if len(args) != 3 or args[1] not in MARKETS or not args[2].isdigit() or int(args[2]) >= len(EXCHANGES):
+                return STALE, None
+            pair, market, ex = arg, args[1], EXCHANGES[int(args[2])]
+            cur = await self.price_fetch(ex, pair, market)
+            if not cur:
+                return f"Не получил цену {html.escape(pair)} с {ex} — попробуйте ещё раз", kb([[("← Назад", f"Pm|{pair}|{market}")]])
+            self.awaiting[chat_id] = (("pprice", pair, market, ex, cur), self.clock())
+            await self.api.reply(chat_id, f"🎯 <b>{html.escape(pair)}</b> · {MARKET_SHORT[market]} · {ex}: сейчас "
+                                          f"<b>{pa.fmt_price(cur)}</b>.\nПри какой цене сообщить? Число, например "
+                                          f"<code>{pa.fmt_price(cur * 1.05)}</code>, или процент: <code>+5%</code>, <code>-3%</code>",
+                                 force_reply(pa.fmt_price(cur)))
+            return None
+        if kind == "Ps" and args:
+            return await self.price_save(arg)
+        if kind == "Pr" and args:
+            return await self.price_rearm(arg)
+        if kind == "Pd" and args:
+            return await self.price_delete(arg)
+        if kind == "Pn":
+            self.awaiting[chat_id] = (("ppair",), self.clock())
+            await self.api.reply(chat_id, "🎯 По какой паре алерт? Полная пара, например <code>BTCUSDT</code>",
+                                 force_reply("BTCUSDT"))
+            return None
+        if kind == "Pl":
+            return await self.screen_prices()
         if kind == "sr" and args:
             await asyncio.to_thread(stables.remove_stable, arg)
             return self.screen_stables()
@@ -813,4 +955,12 @@ async def run_volume_bot():
     await api.set_commands(BOT_COMMANDS)
     started_at = time.time()
     logger.info("Volume bot: команды запущены")
-    await api.poll(lambda u: bot.process_update(u, started_at))
+
+    async def send_alert(text: str, buttons: list) -> bool:
+        delivered = False
+        for chat in ALERT_CHAT_IDS:
+            delivered |= bool(await api.reply(chat, text, kb(buttons)))
+        return delivered        # не доставили никуда — алерт остаётся активным и сработает на следующем проходе
+
+    checker = pa.PriceAlertChecker(bot.prices, send_alert)
+    await asyncio.gather(api.poll(lambda u: bot.process_update(u, started_at)), checker.run())
