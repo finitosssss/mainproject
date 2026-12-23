@@ -148,7 +148,9 @@ class FundingStore:
                          paused: bool = False):
         doc = {"exchanges": exchanges, "threshold": threshold, "window_min": window_min, "paused": paused,
                "updated_at": datetime.now(timezone.utc)}
-        await asyncio.to_thread(lambda: self._db()[TOKENS_COLLECTION].replace_one({"_id": token}, doc, upsert=True))
+        # $set, а не replace: служебное earn_link (связь с вилкой Earn) должно пережить правку токена в боте
+        await asyncio.to_thread(lambda: self._db()[TOKENS_COLLECTION].update_one({"_id": token}, {"$set": doc},
+                                                                                  upsert=True))
 
     async def set_paused(self, token: str, paused: bool) -> bool:
         res = await asyncio.to_thread(lambda: self._db()[TOKENS_COLLECTION].update_one(
@@ -158,6 +160,68 @@ class FundingStore:
     async def delete_token(self, token: str) -> bool:
         res = await asyncio.to_thread(lambda: self._db()[TOKENS_COLLECTION].delete_one({"_id": token}))
         return res.deleted_count > 0
+
+    # --- связь с вилками Earn-трекера (решение владельца 2026-12-23) ---
+    # Вошёл в вилку → токен шорта сам появляется здесь (только биржа шорта, порог и окно по умолчанию);
+    # вышел → убирается. Если токен уже был добавлен вручную — к нему добавляется биржа шорта и снимается пауза,
+    # а при выходе возвращается как было. Что именно сделано, лежит в earn_link: {exchange, created,
+    # added_exchange, was_paused}.
+
+    async def _set_fields(self, token: str, fields: dict, unset: Optional[List[str]] = None):
+        change = {"$set": {**fields, "updated_at": datetime.now(timezone.utc)}}
+        if unset:
+            change["$unset"] = {k: "" for k in unset}
+        await asyncio.to_thread(lambda: self._db()[TOKENS_COLLECTION].update_one({"_id": token}, change))
+
+    async def link_hedge(self, token: str, exchange: str) -> str:
+        """Добавить шорт вилки в мониторинг. → строка для владельца (пусто — ничего не менялось)."""
+        token, exchange = token.upper(), canon_exchange(exchange) or exchange
+        doc = await self.get_token(token)
+        link = (doc or {}).get("earn_link")
+        if link and link.get("exchange") == exchange:
+            return ""
+        prefix = ""
+        if link:                                         # шорт переехал на другую биржу — сначала откатываем старое
+            prefix = (await self.unlink_hedge(token)).replace("📡 ", "") + "; "
+            doc = await self.get_token(token)
+        t, ex = html.escape(token), html.escape(exchange)
+        if doc is None:
+            d = (await self.load_settings())["defaults"]
+            await self.save_token(token, [exchange], d["threshold"], d["window_min"])
+            await self._set_fields(token, {"earn_link": {"exchange": exchange, "created": True}})
+            window = f", окно {d['window_min']} мин" if d["window_min"] else ""
+            return f"📡 {prefix}{t} ({ex}) добавлен в фандинг-монитор: порог {d['threshold']:+g}%{window}"
+        exchanges = list(doc.get("exchanges") or [])
+        added = exchange not in exchanges
+        was_paused = bool(doc.get("paused"))
+        await self._set_fields(token, {"exchanges": exchanges + ([exchange] if added else []), "paused": False,
+                                       "earn_link": {"exchange": exchange, "created": False,
+                                                     "added_exchange": added, "was_paused": was_paused}})
+        what = f"добавлена биржа {ex}" if added else f"{ex} уже отслеживается"
+        return f"📡 {prefix}{t} в фандинг-мониторе: {what}" + (", снят с паузы" if was_paused else "")
+
+    async def unlink_hedge(self, token: str) -> str:
+        """Убрать то, что добавила вилка. Ручные настройки токена не трогаем. → строка для владельца."""
+        token = token.upper()
+        doc = await self.get_token(token)
+        link = (doc or {}).get("earn_link")
+        if not link:
+            return ""                                    # владелец уже убрал токен сам — ничего не делаем
+        t, ex = html.escape(token), html.escape(str(link.get("exchange") or ""))
+        if link.get("created"):
+            await self.delete_token(token)
+            return f"📡 {t} убран из фандинг-монитора"
+        fields, notes = {}, []
+        if link.get("added_exchange"):
+            rest = [e for e in (doc.get("exchanges") or []) if e != link.get("exchange")]
+            if rest:
+                fields["exchanges"] = rest
+                notes.append(f"убрана биржа {ex}")
+        if link.get("was_paused"):
+            fields["paused"] = True
+            notes.append("снова на паузе")
+        await self._set_fields(token, fields, unset=["earn_link"])
+        return f"📡 {t} в фандинг-мониторе: " + (", ".join(notes) if notes else "оставлен как был")
 
 
 class MongoStateStore:

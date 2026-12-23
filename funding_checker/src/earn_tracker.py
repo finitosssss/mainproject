@@ -671,8 +671,10 @@ FundingFn = Callable[[str, str], Awaitable[Optional[Funding]]]
 class EarnTracker:
     def __init__(self, earn_fetchers: Dict[str, Callable[[], Awaitable[Dict[str, Rate]]]], funding_fetch: FundingFn,
                  send: SendFn, tg, store, allowed_chats: List[str],
-                 clock: Callable[[], float] = time.time, pause: Callable[[float], Awaitable] = asyncio.sleep):
+                 clock: Callable[[], float] = time.time, pause: Callable[[float], Awaitable] = asyncio.sleep,
+                 funding_link=None):
         self.earn_fetchers = earn_fetchers
+        self.funding_link = funding_link         # funding_monitor.FundingStore: шорт вилки → фандинг-монитор (None — нет)
         self.funding_fetch = funding_fetch
         self.send = send
         self.tg = tg                             # reply(chat, text, kb) / edit(chat, msg, text, kb) / answer(cb_id)
@@ -1394,7 +1396,9 @@ class EarnTracker:
         await self.store.save_position(pos, self.clock())
         self._forget(token)
         await self._save_pos_state(token)
-        return "✅ <b>Позиция сохранена</b> — слежу за ценой и выгодностью\n\n" + render_position(v, st), None
+        link = await self._sync_funding(token, hedge_ex)
+        return ("✅ <b>Позиция сохранена</b> — слежу за ценой и выгодностью\n\n" + render_position(v, st)
+                + (f"\n\n{link}" if link else "")), None
 
     async def screen_rebalance(self, token: str, chat_id: str) -> Screen:
         pos = await self._find_position(token)
@@ -1449,7 +1453,21 @@ class EarnTracker:
         self._forget(token)
         await self._save_pos_state(token)
         t = html.escape(token)
-        return (f"🗑 {t} убран из позиций" if deleted else f"{t} нет в позициях"), None
+        link = await self._sync_funding(token, None) if deleted else ""
+        return (f"🗑 {t} убран из позиций" if deleted else f"{t} нет в позициях") + (f"\n{link}" if link else ""), None
+
+    async def _sync_funding(self, token: str, hedge_ex: Optional[str]) -> str:
+        """Шорт вилки → фандинг-монитор: есть шорт — добавить (или перенести на новую биржу), нет — убрать.
+        Ошибка не мешает сохранению позиции — только предупреждение."""
+        if not self.funding_link:
+            return ""
+        try:
+            if hedge_ex:
+                return await self.funding_link.link_hedge(token, hedge_ex)
+            return await self.funding_link.unlink_hedge(token)
+        except Exception as e:
+            logger.exception(f"Earn tracker: фандинг-монитор не обновлён для {token}: {e}")
+            return "⚠️ Фандинг-монитор обновить не удалось — добавьте или уберите токен там вручную"
 
     async def screen_list(self, st: dict) -> List[Screen]:
         await self.refresh_earn(st)
@@ -1535,7 +1553,9 @@ async def run_earn_tracker():
         logger.error("Earn tracker: EARN_TRACKER_BOT_TOKEN или EARN_TRACKER_CHAT_IDS не заданы — не запускаюсь")
         return
     api = BotApi(BOT_TOKEN, "Earn tracker")
-    tracker = EarnTracker(FETCHERS, fetch_funding, _send_all, api, MongoStore(), CHAT_IDS)
+    from funding_monitor import FundingStore             # тот же процесс; импорт здесь — чтобы не тянуть его в тесты
+    tracker = EarnTracker(FETCHERS, fetch_funding, _send_all, api, MongoStore(), CHAT_IDS,
+                          funding_link=FundingStore())
     while True:
         try:
             await tracker.load_state()
