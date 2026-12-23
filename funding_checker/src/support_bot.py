@@ -34,6 +34,7 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 from pymongo import MongoClient
 
+from utils import pairs
 from utils.http import SessionManager
 from utils.logger import setup_logger
 from utils.notion import NotionApi, NotionPlans
@@ -224,9 +225,13 @@ class Watcher:
     title: str = ""            # название задачи в списке
     about: str = ""            # что именно отслеживается — для каталога /add
     interval_sec: int = 300
+    notify_only: bool = False  # только уведомление с кнопкой-ссылкой: без «Участвую», Notion и стартового списка
 
     async def fetch(self, params: dict) -> List[Item]:
         raise NotImplementedError
+
+    def link(self, item: Item) -> str:
+        return ""
 
     async def render_new(self, item: Item) -> str:
         raise NotImplementedError
@@ -589,8 +594,324 @@ class OkxXLaunch(Watcher):
                 f"{fmt_d(t.get('joinEndTime'))}, клейм {fmt_d(t.get('claimStartTime'))} · {self.phase(p)}")
 
 
-WATCHERS: Dict[str, Watcher] = {w.type: w for w in (BybitTokenSplash(), OkxFlashEarn(), OkxXLaunch())}
-DEFAULT_TASKS = ["bybit_token_splash", "okx_flash_earn", "okx_x_launch"]   # каждая создаётся один раз
+# ---------------------------------------------------------------- крупные промо (только уведомление)
+# Решение владельца 2026-12-23: из центра кампаний OKX и промо Bybit — только акции с призовым фондом
+# от BIG_PRIZE_USD, доступные в СНГ, без партнёрских, для новичков, обучения, карт и т.п. Только новые после запуска.
+
+BIG_PRIZE_USD = 50_000
+LOW_USERS, LOW_USERS_AFTER_MS = 20, 3 * DAY_MS     # мало участников спустя 3 дня (Four Pillars Cup: 0 за 16 дней)
+PROMO_REGION = re.compile(
+    r"\b(mena|sea|latam|nigeria|ngn|africa\w*|south asia|arab\w*|turk\w*|türkiye|india\w*|pakistan|brazil\w*|brasil|"
+    r"bolivia|argentin\w*|mexic\w*|colombia|peru|chile|german\w*|deutsch\w*|austria\w*|europe\w*|eea|uk|japan\w*|"
+    r"korea\w*|vietnam\w*|indonesia\w*|philippin\w*|thai\w*|malaysia\w*|uae|dubai|souq|australia\w*|singapore)\b|"
+    r"[؀-ۿ฀-๿぀-ヿ一-鿿가-힯]|"        # арабский, тайский, CJK, корейский
+    r"[ăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]|"                     # вьетнамский
+    r"[ñ¿¡ãõç]|\b(gana|hasta|bienvenid\w*|vuelve|impulsa|diciembre|retirables|recompensas|ganhe|até)\b",
+    re.I)
+PROMO_REGION_SLUG = re.compile(r"^(tr|ae|af|sea|mena|nea|au|br|in|id|vn|th|ph|ng|za|de|at|eu|uk|jp|kr)-|-(tr|ae|mena|sea|latam|br)$",
+                               re.I)
+PROMO_AFFILIATE = re.compile(r"affiliate|exclusive for|trade with|referral|refer a friend|referral code|invite|"
+                             r"\bx okx\b|okx x |community|blogger|kol\b", re.I)
+PROMO_NEWBIE = re.compile(r"new user|newcomer|новичк|new vip|welcome|journey|bring your vip|back to vip|way back|to vip ?1|"
+                          r"road to vip|level up|first api|first trade|non-vip|\bnub\b", re.I)
+PROMO_JUNK = re.compile(r"\bcard\b|карт[аыу]|money app|creator|ambassador|campaigns? hub|school|learn|educat|skills|"
+                        r"обуч|школ|\bama\b|p2p|bybit pay|recap|rewind|update:|featured ads|orbit|research|report|"
+                        r"copy ?trad|lead trader|лид-трейдер|копитрейд|man city|partnership|now available|"
+                        r"покупка bitcoin|инвестируйте|рынок криптовалют|blockchain|блокчейн|cashback|кэшбэк|"
+                        r"spend the year|puzzle hunt|demo arena|token splash", re.I)
+PROMO_BAD_CATEGORY = {"AFFILIATE_CHANNEL_ACTIVITY", "USER_LANDING_PAGE"}
+PRIZE_WORD = re.compile(r"prize|pool|reward|share|airdrop|giveaway|\bwin\b|\bearn\b|bonus|приз|наград|фонд|пул|разыгр|"
+                        r"делите|распредел|бонус|выигр", re.I)
+# в тексте страницы много порогов объёма («Reach 1,250,000 USDT in Trading Volume»): там считаем только суммы
+# вплотную к «prize pool / в наградах / фонд»
+STRONG_PRIZE_BEFORE = re.compile(r"(prize pool|reward pool|pool of|share( up to| a)?|призов\w* фонд\w*|фонд\w*|"
+                                 r"total rewards?|в общей сложности)\W{0,25}(is\W{0,3}|of\W{0,3}|up to\W{0,3}|до\W{0,3})?\$?\s?$",
+                                 re.I)
+STRONG_PRIZE_AFTER = re.compile(r"^\s?(\w+\s?)?(prize pool|reward pool|in rewards|in prizes|rewards? pool|в наградах|"
+                                r"призов\w* фонд\w*|наград)", re.I)
+NOT_PRIZE_BEFORE = re.compile(r"(volume|объ[её]м\w*|актив\w*|asset\w*|balance|minimum|at least|минимум|не менее|"
+                              r"эквивалент\w*|deposit\w*|депозит\w*|reach\w*|achiev\w*|достиг\w*|наберите|trade|≥|>=)"
+                              r"\W{0,12}(of\W{0,3})?(up to\W{0,3})?\$?\s?$", re.I)
+NOT_PRIZE_AFTER = re.compile(r"^\s?(in |of )?(trading )?(vol|объ[её]м|оборот|deposit|депозит|net deposit)", re.I)
+AMOUNT_RE = re.compile(
+    r"(?<![\w.,])(?:\$\s?(?P<d>\d[\d\s.,]*\d|\d)\s?(?P<du>(?i:млрд|млн|тыс|million|mln|billion|bn|[mkb]))?(?![\w])"
+    r"|(?P<n>\d[\d\s.,]*\d|\d)\s?(?P<nu>(?i:млрд|млн|тыс|million|mln|billion|[mkb]))?\s?(?P<tok>[A-Z][A-Z0-9]{0,9})\b)")
+UNIT = {"k": 1e3, "тыс": 1e3, "m": 1e6, "mln": 1e6, "million": 1e6, "млн": 1e6, "b": 1e9, "bn": 1e9, "billion": 1e9,
+        "млрд": 1e9}
+
+
+def parse_number(raw: str, has_unit: bool) -> Optional[float]:
+    """«3 053 300», «1,000,000», «5.000.000», «1.5», «3» → число."""
+    s = re.sub(r"[\s  ]", "", raw)
+    if "," in s and "." in s:
+        s = s.replace(",", "") if s.rfind(".") > s.rfind(",") else s.replace(".", "").replace(",", ".")
+    for sep in (",", "."):
+        if sep in s:
+            parts = s.split(sep)
+            thousands = len(parts) > 2 or (len(parts[-1]) == 3 and not has_unit)
+            s = s.replace(sep, "") if thousands else s.replace(sep, ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+async def prize_usd(text: str, rate: Callable[[str], Awaitable[Optional[float]]] = None,
+                    strict: bool = False) -> Tuple[float, str]:
+    """Призовой фонд в тексте, в $: суммы рядом со словами «фонд / наград / prize / share…», но не пороги объёма
+    и активов. Суммы в токенах — по курсу к USDT. → ($, как написано).
+    Обычный режим (название, описание) — самая крупная сумма. strict (текст страницы) — только суммы вплотную
+    к «prize pool / в наградах», и берётся самая частая: на страницах OKX бывают опечатки вроде «2500,000 USDT»."""
+    rate = rate or pairs.usd_rate
+    best, shown = 0.0, ""
+    found: Dict[float, list] = {}
+    for m in AMOUNT_RE.finditer(text or ""):
+        num, unit, token = (m.group("d"), m.group("du"), "USD") if m.group("d") else (m.group("n"), m.group("nu"), m.group("tok"))
+        before, after = text[max(0, m.start() - 70):m.start()], text[m.end():m.end() + 45]
+        if NOT_PRIZE_BEFORE.search(before) or NOT_PRIZE_AFTER.search(after):
+            continue
+        if strict and not (STRONG_PRIZE_BEFORE.search(before) or STRONG_PRIZE_AFTER.search(after)):
+            continue
+        if not strict and not PRIZE_WORD.search(before + " " + after):
+            continue
+        if token in ("USD", "USDT", "USDC") or token.startswith("USD"):
+            usd_per = 1.0
+        elif token in ("APR", "APY", "X", "PM", "AM", "UTC", "VIP", "TOP", "API", "NFT"):
+            continue
+        else:
+            usd_per = await rate(token)
+            if not usd_per:
+                continue
+        value = parse_number(num, bool(unit))
+        if value is None:
+            continue
+        usd = value * UNIT.get((unit or "").lower(), 1) * usd_per
+        hit = found.setdefault(round(usd), [0, re.sub(r"\s+", " ", m.group(0)).strip()])
+        hit[0] += 1
+    if not found:
+        return best, shown
+    pick = (max(found, key=lambda v: (found[v][0], v)) if strict else max(found))
+    return float(pick), found[pick][1]
+
+
+def promo_skip_reason(title: str, desc: str, slug: str, category: str = "", users: Optional[int] = None,
+                      start_ms: int = 0, now_ms: Optional[float] = None) -> Optional[str]:
+    """Почему акция не подходит владельцу (None — подходит, дальше решает размер фонда)."""
+    text = f"{title} {desc}"
+    if category in PROMO_BAD_CATEGORY or PROMO_AFFILIATE.search(text) or PROMO_AFFILIATE.search(slug):
+        return "партнёрская"
+    if PROMO_REGION.search(text) or PROMO_REGION.search(slug.replace("-", " ")) or PROMO_REGION_SLUG.search(slug):
+        return "не для СНГ"
+    if PROMO_NEWBIE.search(text) or PROMO_NEWBIE.search(slug.replace("-", " ")):
+        return "для новичков"
+    if PROMO_JUNK.search(text) or PROMO_JUNK.search(slug.replace("-", " ")):
+        return "не промо"
+    now_ms = now_ms if now_ms is not None else now_ts() * 1000
+    if users is not None and users < LOW_USERS and start_ms and now_ms - start_ms > LOW_USERS_AFTER_MS:
+        return "мало участников"
+    return None
+
+
+class BigPromoWatcher(Watcher):
+    """Общее для крупных промо: фильтр, фонд в $, уведомление с кнопкой-ссылкой."""
+    notify_only = True
+    interval_sec = 1800
+    exchange = ""
+
+    async def candidates(self) -> List[dict]:
+        """[{key, title, desc, slug, category, users, start, end, url, body?}]"""
+        raise NotImplementedError
+
+    async def body(self, c: dict) -> str:
+        """Текст страницы акции — если фонда нет в названии и описании (None — не удалось получить)."""
+        return ""
+
+    async def fetch(self, params: dict) -> List[Item]:
+        now_ms = now_ts() * 1000
+        items = []
+        for c in await self.candidates():
+            if c.get("end") and c["end"] < now_ms:
+                continue
+            if promo_skip_reason(c["title"], c.get("desc", ""), c.get("slug", ""), c.get("category", ""),
+                                 c.get("users"), c.get("start") or 0, now_ms):
+                continue
+            usd, shown = await prize_usd(f"{c['title']}. {c.get('desc', '')}")
+            if usd < BIG_PRIZE_USD:
+                extra = await self.body(c)
+                if extra is None:
+                    continue                            # страница не ответила — попробую в следующий раз
+                body_usd, body_shown = await prize_usd(extra, strict=True)
+                if body_usd > usd:
+                    usd, shown = body_usd, body_shown
+            if usd >= BIG_PRIZE_USD:
+                items.append(Item(c["key"], {**c, "prize_usd": usd, "prize_text": shown}))
+        return items
+
+    def link(self, item: Item) -> str:
+        return item.data.get("url") or ""
+
+    @staticmethod
+    def _usd(x: float) -> str:
+        return f"${x / 1e6:.1f} млн".replace(".0 ", " ") if x >= 1e6 else f"${fmt_num(round(x))}"
+
+    def _prize(self, d: dict) -> str:
+        usd, shown = d.get("prize_usd") or 0, d.get("prize_text") or ""
+        approx = "" if shown.startswith("$") or re.search(r"USD", shown) else f" (≈ {self._usd(usd)})"
+        return f"{html.escape(shown)}{approx}" if shown else self._usd(usd)
+
+    async def render_new(self, item: Item) -> str:
+        d = item.data
+        lines = [f"🔥 <b>{self.exchange}: {html.escape(d['title'])}</b>", f"💰 Призовой фонд: {self._prize(d)}"]
+        period = date_short(d.get("start") or 0, d.get("end") or 0, 0, "")
+        if period:
+            lines.append(f"📅 {period} (Киев)")
+        if d.get("users"):
+            lines.append(f"👥 Участников: {fmt_num(d['users'])}")
+        if d.get("desc") and d["desc"].strip() != d["title"].strip():
+            lines.append(f"📝 {html.escape(d['desc'][:250])}")
+        return "\n".join(lines)
+
+    def render_short(self, item: Item) -> str:
+        d = item.data
+        period = date_short(d.get("start") or 0, d.get("end") or 0, 0, "")
+        return f"• <b>{html.escape(d['title'])}</b> — {self._prize(d)}" + (f" · {period}" if period else "")
+
+
+class OkxBigPromos(BigPromoWatcher):
+    """Центр кампаний OKX (публичный список сайта) + скрытые из списка кампании (турнир «Финал года» и т.п. видны
+    только в баннерах приложения) — их берём из карты сайта landingpage001.xml, детали — из данных страницы."""
+    type = "okx_big_promos"
+    title = "OKX · крупные промо (фонд от $50 000)"
+    about = "акции центра кампаний OKX с призовым фондом от $50 000 — только уведомление со ссылкой"
+    exchange = "OKX"
+    LIST = "https://www.okx.com/priapi/v3/growth/portal/common/campaign-center/list"
+    SITEMAP = "https://www.okx.com/landingpage001.xml"
+    PAGE = "https://www.okx.com/ru/campaigns/{}"
+    STATE_RE = re.compile(r'window\.__INIT_STATE__\.appContext = parseData\(("(?:[^"\\]|\\.)*")')
+    PAUSE = 1.2
+
+    def __init__(self):
+        self.pages = DetailCache(self._load_page, ttl=6 * 3600)
+
+    @staticmethod
+    def _texts(row: dict) -> Tuple[str, str]:
+        c = {x.get("fieldName"): x.get("content") or "" for x in ((row.get("i18nContents") or {}).get("contents") or [])}
+        return c.get("rewardsCenterCard_name", "").strip(), c.get("rewardsCenterCard_description", "").strip()
+
+    async def _list(self) -> List[dict]:
+        out, page = [], 1
+        while page <= 10:
+            data = await get_json(self.LIST, {"targetMarket": "global", "pageNo": page, "pageSize": 50})
+            d = (data or {}).get("data") or {}
+            if d.get("degraded"):
+                raise RuntimeError("центр кампаний OKX отдал упрощённый ответ (degraded)")
+            out += d.get("rows") or []
+            if not d.get("hasNextPage"):
+                break
+            page += 1
+            await asyncio.sleep(self.PAUSE)
+        return out
+
+    async def _load_page(self, slug: str) -> dict:
+        await asyncio.sleep(self.PAUSE)
+        page, _ = await get_text(self.PAGE.format(slug))
+        title = re.search(r"<title[^>]*>(.*?)</title>", page, re.S)
+        meta = re.search(r'<meta name="description" content="([^"]*)"', page)
+        m = self.STATE_RE.search(page)
+        raw = json.loads(m.group(1)) if m else ""
+
+        def num(key: str) -> int:
+            x = re.search(r'"%s":"?(\d+)' % key, raw)
+            return int(x.group(1)) if x else 0
+
+        cat = re.search(r'"activityCategory":"([^"]*)"', raw)
+        text = html.unescape(re.sub(r"<[^>]+>|\\u003c[^>]*?\\u003e|\\[nrt]", " ", raw))
+        return {"title": html.unescape(title.group(1)).replace("| OKX", "").strip() if title else slug,
+                "desc": re.sub(r"^OKX\s*-\s*", "", html.unescape(meta.group(1))).strip() if meta else "",
+                "category": cat.group(1) if cat else "", "start": num("startTime"), "end": num("endTime"),
+                "body": re.sub(r"\s+", " ", text)[:60_000]}
+
+    async def candidates(self) -> List[dict]:
+        out, listed = [], set()
+        for r in await self._list():
+            slug = str(r.get("urlSlug") or "")
+            if not slug:
+                continue
+            listed.add(slug)
+            if int(r.get("status") or 0) not in (0, 1):     # 1 — идёт, 0 — скоро; 2 — закончилась
+                continue
+            title, desc = self._texts(r)
+            out.append({"key": slug, "slug": slug, "title": title or slug, "desc": desc,
+                        "category": r.get("activityCategory") or "", "users": r.get("joinedUsersCount"),
+                        "start": int(r.get("startTime") or 0), "end": int(r.get("endTime") or 0),
+                        "url": self.PAGE.format(slug)})
+        try:
+            await asyncio.sleep(self.PAUSE)
+            xml, _ = await get_text(self.SITEMAP)
+            hidden = [s for s in dict.fromkeys(re.findall(r"<loc>https://www\.okx\.com/campaigns/([\w-]+)</loc>", xml))
+                      if s not in listed]
+        except Exception as e:
+            logger.warning(f"OKX промо: карта сайта не получена: {e}")
+            hidden = []
+        now_ms = now_ts() * 1000
+        for slug in hidden:
+            if promo_skip_reason("", "", slug):               # отсекаем по адресу ещё до запроса страницы
+                continue
+            p = await self.pages.get(slug, "OKX промо")
+            if not p or (p.get("end") and p["end"] < now_ms):
+                continue
+            out.append({"key": slug, "slug": slug, "title": p["title"], "desc": p["desc"], "category": p["category"],
+                        "users": None, "start": p["start"], "end": p["end"], "url": self.PAGE.format(slug),
+                        "body": p["body"]})
+        self.pages.keep(set(hidden) | listed)
+        return out
+
+    async def body(self, c: dict) -> Optional[str]:
+        if "body" in c:
+            return c["body"]
+        p = await self.pages.get(c["slug"], "OKX промо")
+        return p.get("body") if p else None
+
+
+class BybitBigPromos(BigPromoWatcher):
+    """Официальный API объявлений Bybit: «Latest Campaigns» (в т.ч. акции Earn) + Launchpool из новых листингов."""
+    type = "bybit_big_promos"
+    title = "Bybit · крупные промо (фонд от $50 000)"
+    about = "промоакции Bybit (кампании, Earn, Launchpool) с призовым фондом от $50 000 — только уведомление со ссылкой"
+    exchange = "Bybit"
+    API = "https://api.bybit.com/v5/announcements/index"
+    PAGES = 2
+
+    async def _type(self, kind: str) -> List[dict]:
+        out = []
+        for page in range(1, self.PAGES + 1):
+            data = await get_json(self.API, {"locale": "en-US", "type": kind, "limit": 50, "page": page})
+            if not isinstance(data, dict) or data.get("retCode") != 0:
+                raise RuntimeError(f"retCode={data.get('retCode') if isinstance(data, dict) else '?'}")
+            out += (data.get("result") or {}).get("list") or []
+            await asyncio.sleep(1)
+        return out
+
+    async def candidates(self) -> List[dict]:
+        rows = await self._type("latest_activities")
+        rows += [r for r in await self._type("new_crypto") if "launchpool" in str(r.get("title", "")).lower()]
+        out, now_ms = [], now_ts() * 1000
+        for r in rows:
+            end = int(r.get("endDateTimestamp") or 0)
+            if not end and now_ms - int(r.get("publishTime") or 0) > 30 * DAY_MS:
+                continue                                  # без даты конца и старше месяца — уже неактуально
+            url = str(r.get("url") or "")
+            slug = url.rstrip("/").split("/")[-1]
+            out.append({"key": slug or str(r.get("title")), "slug": "", "title": str(r.get("title") or "").strip(),
+                        "desc": str(r.get("description") or "").strip(), "users": None,
+                        "start": int(r.get("startDateTimestamp") or 0), "end": end, "url": url})
+        return out
+
+
+WATCHERS: Dict[str, Watcher] = {w.type: w for w in (BybitTokenSplash(), OkxFlashEarn(), OkxXLaunch(),
+                                                    OkxBigPromos(), BybitBigPromos())}
+DEFAULT_TASKS = ["bybit_token_splash", "okx_flash_earn", "okx_x_launch",   # каждая создаётся один раз
+                 "okx_big_promos", "bybit_big_promos"]
 LEGACY_DEFAULTS = {"bybit_token_splash", "okx_flash_earn"}                  # были до флагов seeded_<тип>
 
 
@@ -948,17 +1269,26 @@ class SupportEngine:
         seen_set = set(seen)
         if not state.get("initialized"):
             # отправная точка: тихо сообщаем, что активно сейчас, дальше — только новое
-            listing = "\n".join(watcher.render_short(i) for i in items) or "сейчас ничего не идёт"
-            await self.send(f"👀 Слежу: <b>{html.escape(task['name'])}</b>\nСейчас активно:\n{listing}", True)
+            if watcher.notify_only:    # владелец просил только новые — без списка текущих
+                await self.send(f"👀 Слежу: <b>{html.escape(task['name'])}</b>\nПришлю новые акции, когда появятся.", True)
+            else:
+                listing = "\n".join(watcher.render_short(i) for i in items) or "сейчас ничего не идёт"
+                await self.send(f"👀 Слежу: <b>{html.escape(task['name'])}</b>\nСейчас активно:\n{listing}", True)
             seen = [i.key for i in items]
             state.update(initialized=True)
         else:
             for item in items:
                 if item.key in seen_set:
                     continue
-                doc = await self.promos.remember(watcher, item)
-                pid = doc["_id"]
-                if await self.send(doc["html"], False, kb([self.promos.buttons(doc, lambda op: f"x|{op}|p|{pid}")])):
+                if watcher.notify_only:
+                    url = watcher.link(item)
+                    markup = {"inline_keyboard": [[{"text": "🔗 Открыть акцию", "url": url}]]} if url else None
+                    sent = await self.send(await watcher.render_new(item), False, markup)
+                else:
+                    doc = await self.promos.remember(watcher, item)
+                    pid = doc["_id"]
+                    sent = await self.send(doc["html"], False, kb([self.promos.buttons(doc, lambda op: f"x|{op}|p|{pid}")]))
+                if sent:
                     seen.append(item.key)
                     seen_set.add(item.key)
                 else:
